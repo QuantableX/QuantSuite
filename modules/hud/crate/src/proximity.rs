@@ -41,10 +41,16 @@ struct Area {
     tab: Rect,
     monitor: Rect,
     scale: f64,
+    /// The pointer cannot be followed here (see [`pointer_tracked`]): the
+    /// tab stays visible instead of waiting for a pointer that never comes.
+    always_visible: bool,
 }
 
 impl Area {
     fn distance(self, cursor: Option<(f64, f64)>) -> f64 {
+        if self.always_visible {
+            return 0.0;
+        }
         cursor
             .filter(|point| self.monitor.contains(*point))
             .map(|point| self.tab.distance(point) / self.scale)
@@ -295,17 +301,32 @@ fn place(window: &WebviewWindow, placement: Placement) -> Result<(), String> {
     })
 }
 
-pub fn tucked(window: &WebviewWindow, monitor: &tauri::Monitor) -> Result<(), String> {
-    let position = window.outer_position().map_err(|e| e.to_string())?;
-    let size = window.outer_size().map_err(|e| e.to_string())?;
+/// Whether the pointer position is known wherever the pointer is. Not in a
+/// Linux Wayland session: natively tao reports (0, 0), and through XWayland
+/// the position only moves while the pointer is over an X11 window.
+fn pointer_tracked() -> bool {
+    #[cfg(target_os = "linux")]
+    if crate::wayland_session() {
+        return false;
+    }
+    true
+}
+
+/// `tab` is the frame the window was just given. Not a read-back: on Linux
+/// GTK reports the new position only once the window manager has applied it.
+pub fn tucked(
+    window: &WebviewWindow,
+    monitor: &tauri::Monitor,
+    tab: crate::layout::Frame,
+) -> Result<(), String> {
     place(
         window,
         Placement::Tucked(Area {
             tab: Rect {
-                x: position.x as f64,
-                y: position.y as f64,
-                width: size.width as f64,
-                height: size.height as f64,
+                x: tab.x as f64,
+                y: tab.y as f64,
+                width: tab.width as f64,
+                height: tab.height as f64,
             },
             monitor: Rect {
                 x: monitor.position().x as f64,
@@ -314,6 +335,7 @@ pub fn tucked(window: &WebviewWindow, monitor: &tauri::Monitor) -> Result<(), St
                 height: monitor.size().height as f64,
             },
             scale: monitor.scale_factor(),
+            always_visible: !pointer_tracked(),
         }),
     )
 }
@@ -352,10 +374,25 @@ mod tests {
                 height: 1080.0 * scale,
             },
             scale,
+            always_visible: false,
         }
     }
     fn at(ms: u64) -> Duration {
         Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn untracked_pointer_keeps_the_tab_visible_but_obeys_the_tray() {
+        let mut a = area(1.0, false, (0.0, 0.0));
+        a.always_visible = true;
+        let mut v = Visibility::default();
+        v.place(Placement::Tucked(a));
+        // tao's Wayland answer (0, 0), no answer, a far pointer: all visible.
+        assert_eq!(v.desired(true, Some((0.0, 0.0)), at(0)), Some(true));
+        assert_eq!(v.desired(true, None, at(500)), Some(true));
+        assert_eq!(v.desired(true, Some((1900.0, 10.0)), at(1000)), Some(true));
+        assert_eq!(v.desired(false, None, at(1050)), Some(false));
+        assert_eq!(v.desired(true, None, at(1100)), Some(true));
     }
 
     #[test]
