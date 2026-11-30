@@ -93,6 +93,14 @@ const dateLabel = computed(() =>
     month: 'long',
   })
 )
+// "At a glance" boxes sit in two pairs: one row when every box fits there,
+// else one row per pair (2 x 2, never 3 + 1).
+const statPairs = computed(() => {
+  const first =
+    Number(isModuleEnabled('notes')) + Number(isModuleEnabled('mcp'))
+  const second = Number(isModuleEnabled('memory')) + 1
+  return { first, second, total: first + second }
+})
 
 function emitShell(event: string, detail?: unknown) {
   window.dispatchEvent(new CustomEvent(`qss:${event}`, { detail }))
@@ -367,7 +375,11 @@ onUnmounted(stopLive)
             <p v-if="ws.error.value" class="home-error" role="alert">
               {{ ws.error.value }}
             </p>
-            <ul v-if="ws.sorted.value.length" class="home-workspace-list">
+            <ul
+              v-if="ws.sorted.value.length"
+              class="home-workspace-list"
+              :style="{ '--home-workspace-count': ws.sorted.value.length }"
+            >
               <li
                 v-for="w in ws.sorted.value"
                 :key="w.id"
@@ -438,20 +450,36 @@ onUnmounted(stopLive)
                 <RefreshCw :size="14" :class="{ 'home-spinning': loading }" />
               </button>
             </div>
-            <div class="home-stat-grid" :aria-busy="loading">
-              <button v-if="isModuleEnabled('notes')" @click="router.push('/notes')">
-                <strong>{{ count('notes') }}</strong
-                ><span>Note items<ArrowUpRight :size="12" /></span></button
-              ><button v-if="isModuleEnabled('mcp')" @click="emitShell('drawer', { tab: 'kanban' })">
-                <strong>{{ count('kanban') }}</strong
-                ><span>Kanban cards<ArrowUpRight :size="12" /></span></button
-              ><button v-if="isModuleEnabled('memory')" @click="router.push('/memory')">
-                <strong>{{ count('memory') }}</strong
-                ><span>Memories<ArrowUpRight :size="12" /></span></button
-              ><button @click="router.push('/processes')">
-                <strong>{{ runningProcesses }}</strong
-                ><span>Processes<ArrowUpRight :size="12" /></span>
-              </button>
+            <div
+              class="home-stat-grid"
+              :aria-busy="loading"
+              :style="{ '--home-stat-total': statPairs.total }"
+            >
+              <div
+                v-if="statPairs.first"
+                class="home-stat-pair"
+                :style="{ '--home-stat-boxes': statPairs.first }"
+              >
+                <button v-if="isModuleEnabled('notes')" @click="router.push('/notes')">
+                  <strong>{{ count('notes') }}</strong
+                  ><span>Note items<ArrowUpRight :size="12" /></span></button
+                ><button v-if="isModuleEnabled('mcp')" @click="emitShell('drawer', { tab: 'kanban' })">
+                  <strong>{{ count('kanban') }}</strong
+                  ><span>Kanban cards<ArrowUpRight :size="12" /></span>
+                </button>
+              </div>
+              <div
+                class="home-stat-pair"
+                :style="{ '--home-stat-boxes': statPairs.second }"
+              >
+                <button v-if="isModuleEnabled('memory')" @click="router.push('/memory')">
+                  <strong>{{ count('memory') }}</strong
+                  ><span>Memories<ArrowUpRight :size="12" /></span></button
+                ><button @click="router.push('/processes')">
+                  <strong>{{ runningProcesses }}</strong
+                  ><span>Processes<ArrowUpRight :size="12" /></span>
+                </button>
+              </div>
             </div>
             <p v-if="countsError" class="home-data-note" role="status">
               Some data is unavailable. Refresh to try again.
@@ -962,24 +990,46 @@ onUnmounted(stopLive)
   color: var(--qss-text-secondary);
   margin: 0 0 17px;
 }
+.home-workspaces {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+}
 .home-workspace-list {
-  --home-workspace-row-height: clamp(58px, 7.5cqh, 76px);
+  /* A row is exactly as tall as its name and path (explicit line heights).
+     The list shows at least min(n, 3) rows, grows into the free sidebar
+     space up to every workspace and scrolls only past that. The +1px in
+     max-height keeps rounding from adding a scrollbar to a full list. */
+  --home-workspace-pad: clamp(12px, 1.6cqh, 20px);
+  --home-workspace-row-height: calc(
+    2 * var(--home-workspace-pad) + 1.35 * var(--home-body) + 5px + 1.3 *
+      var(--home-small)
+  );
+  --home-workspace-rows: min(var(--home-workspace-count, 3), 3);
+  flex: 1 1 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-height: calc(
+    var(--home-workspace-rows) * (var(--home-workspace-row-height) + 3px) - 3px
+  );
+  max-height: calc(
+    var(--home-workspace-count, 3) * (var(--home-workspace-row-height) + 3px) -
+      2px
+  );
   margin: 0;
   padding: 0;
   list-style: none;
-  max-height: calc(
-    var(--home-workspace-row-height) + var(--home-workspace-row-height) +
-      var(--home-workspace-row-height) + 18px
-  );
   overflow-x: hidden;
   overflow-y: auto;
 }
 .home-workspace-list li {
+  flex: none;
   display: flex;
   align-items: center;
   height: var(--home-workspace-row-height);
   border-radius: 7px;
-  margin: 3px 0;
+  margin: 0;
   padding-right: 4px;
 }
 .home-workspace-list li.is-active {
@@ -995,7 +1045,7 @@ onUnmounted(stopLive)
   gap: 9px;
   border: 0;
   background: none;
-  padding: clamp(12px, 1.6cqh, 20px) 9px;
+  padding: var(--home-workspace-pad) 9px;
   text-align: left;
 }
 .home-folder {
@@ -1012,6 +1062,7 @@ onUnmounted(stopLive)
   display: block;
   font-size: var(--home-body);
   font-weight: 500;
+  line-height: 1.35;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1022,7 +1073,7 @@ onUnmounted(stopLive)
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--qss-text-secondary);
-  font: var(--home-small) var(--qss-font-mono);
+  font: var(--home-small) / 1.3 var(--qss-font-mono);
   margin-top: 5px;
 }
 .home-active-dot {
@@ -1064,10 +1115,25 @@ onUnmounted(stopLive)
   border-top: 1px solid var(--qss-border);
 }
 .home-stat-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(94px, 1fr));
+  display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   margin-top: 9px;
+}
+/* Each pair asks for its share of one row. A box too narrow there for its
+   number and label pushes its pair past that share, the row wraps and each
+   pair gets a row of its own: one row or 2 x 2, never 3 + 1, whatever the
+   font. The 0.5px keeps rounding from wrapping a row that fits. */
+.home-stat-pair {
+  flex: var(--home-stat-boxes) 1
+    calc(
+      (100% + 8px) * var(--home-stat-boxes) / var(--home-stat-total) - 8.5px
+    );
+  min-width: max-content;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 8px;
 }
 .home-stat-grid button {
   text-align: left;
@@ -1208,11 +1274,8 @@ onUnmounted(stopLive)
   .home-quick-actions button {
     padding: 10px;
   }
-  .home-workspace {
-    padding-block: 8px;
-  }
   .home-workspace-list {
-    --home-workspace-row-height: 48px;
+    --home-workspace-pad: 8px;
   }
   .home-caption {
     margin-bottom: 10px;
@@ -1248,11 +1311,6 @@ onUnmounted(stopLive)
 @container (min-width: 1051px) and (max-height: 750px) {
   .home-inner {
     --home-scale: 0.85;
-  }
-}
-@container (max-width: 1600px) {
-  .home-stat-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 @container (max-width: 1050px) {
@@ -1308,7 +1366,7 @@ onUnmounted(stopLive)
   }
   .home-app-grid,
   .home-sidebar {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .home-section-head {
     flex-wrap: wrap;
