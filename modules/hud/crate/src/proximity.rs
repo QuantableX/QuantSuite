@@ -306,10 +306,13 @@ fn place(window: &WebviewWindow, placement: Placement) -> Result<(), String> {
 /// the position only moves while the pointer is over an X11 window.
 fn pointer_tracked() -> bool {
     #[cfg(target_os = "linux")]
-    if crate::wayland_session() {
-        return false;
+    {
+        !crate::wayland_session()
     }
-    true
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
 }
 
 /// `tab` is the frame the window was just given. Not a read-back: on Linux
