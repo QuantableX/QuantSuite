@@ -54,9 +54,13 @@ features = [
     "Win32_Graphics_Gdi",
 ]
 
+# Not "vendored": a static libdbus inside the binary is exported to and
+# interposes the system's libdbus-1, which GTK's AT-SPI bridge loads too. Two
+# copies sharing one connection corrupt its mutexes; the app then hangs or
+# aborts (glibc "tpp.c: __pthread_tpp_change_priority") as soon as an AT-SPI
+# client talks to it. Link the system library (libdbus-1-dev) instead.
 [target."cfg(target_os=\"linux\")".dependencies.dbus]
 version = "0.9"
-features = ["vendored"]
 
 [target."cfg(target_os=\"linux\")".dependencies.libwayshot]
 version = "0.2"

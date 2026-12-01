@@ -7,7 +7,7 @@
       'position-top': isTop,
     }"
     :data-hud-section="activeModule"
-    @mouseleave="onMouseLeave"
+    @mouseleave="onDomMouseLeave"
   >
     <!-- Trigger zone (left for right-position) -->
     <div
@@ -863,6 +863,7 @@ const isTucked = ref(true);
 let unlistenPosition: (() => void) | undefined;
 let unlistenMonitor: (() => void) | undefined;
 let unlistenRecover: (() => void) | null = null;
+let unlistenPointerLeft: (() => void) | null = null;
 const activeModule = ref("home");
 const settingsSection = ref('display');
 const settingsTabs = [
@@ -1077,6 +1078,21 @@ onMounted(async () => {
       console.warn("Failed to listen for window recovery:", e);
     }
 
+    // Linux: under XWayland the page's own mouseleave never fires when the
+    // pointer leaves the window, so the crate forwards GTK's leave-notify.
+    try {
+      const { getCurrentWebviewWindow } =
+        await import("@tauri-apps/api/webviewWindow");
+      unlistenPointerLeft = await getCurrentWebviewWindow().listen(
+        "hud:pointer-left",
+        () => {
+          void onMouseLeave();
+        },
+      );
+    } catch (e) {
+      console.warn("Failed to listen for the pointer leaving:", e);
+    }
+
     if (windowLabel.value !== 'dual-right') {
       const { listen } = await import('@tauri-apps/api/event');
       unlistenPosition = await listen<WindowPosition>('hud:position-change', event => {
@@ -1147,6 +1163,8 @@ onUnmounted(() => {
   unlistenMonitor?.();
   unlistenRecover?.();
   unlistenRecover = null;
+  unlistenPointerLeft?.();
+  unlistenPointerLeft = null;
 });
 
 /**
@@ -1195,6 +1213,16 @@ async function onMouseLeave() {
     });
   }
   isTucked.value = true;
+}
+
+// WebKitGTK (Linux) fires mouseleave when the window grows under a resting
+// pointer (the panel closed again as it opened) and, under XWayland, never
+// when the pointer really leaves. There the crate's checked
+// `hud:pointer-left` decides instead.
+const domMouseLeaveIsReliable = !navigator.userAgent.includes("Linux");
+
+function onDomMouseLeave() {
+  if (domMouseLeaveIsReliable) void onMouseLeave();
 }
 
 async function onTriggerClick() {

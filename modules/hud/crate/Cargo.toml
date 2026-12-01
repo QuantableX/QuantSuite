@@ -39,6 +39,11 @@ tauri-plugin-clipboard-manager = { workspace = true }
 # Opt-in real WebView2 tests; ordinary unit tests need no window/event loop.
 native-tests = ["tauri/test"]
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# One combined move+resize on the overlay's GDK window (`move_resize_at_once`).
+# Same version tauri's runtime uses.
+gtk = "0.18"
+
 [target.'cfg(windows)'.dependencies]
 # Win32 only. The WinRT speech features (Media_SpeechRecognition) went with
 # the Windows dictation engine: Whisper runs in the quantvoice sidecar now.
