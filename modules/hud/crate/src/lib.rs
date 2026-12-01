@@ -77,6 +77,21 @@ fn get_work_area(monitor: &tauri::Monitor) -> layout::Frame {
         }
     }
 
+    // Linux: GDK's work area of this monitor (panels excluded, GNOME's bar is
+    // at the top). The 48px guess below put the HUD under it.
+    #[cfg(not(target_os = "windows"))]
+    {
+        let area = monitor.work_area();
+        if area.size.width > 0 && area.size.height > 0 {
+            return layout::Frame {
+                x: area.position.x,
+                y: area.position.y,
+                width: area.size.width,
+                height: area.size.height,
+            };
+        }
+    }
+
     // Fallback: assume 48 logical-px taskbar
     layout::Frame {
         x: monitor.position().x, y: monitor.position().y,
@@ -291,6 +306,27 @@ async fn capture_screen(region: Option<[i32; 4]>, default_crop: Option<bool>) ->
 const CONTENT_WIDTH: i32 = 320; // Width of main content area
 const TRIGGER_WIDTH: i32 = 20;  // Width of the rounded edge tab
 const TOTAL_WIDTH: i32 = CONTENT_WIDTH + TRIGGER_WIDTH; // 340px
+
+/// GTK3 ignores `set_size` on a window that is not resizable: it keeps its
+/// own size guess (at least 200px, tao#561), so on Linux the HUD could neither
+/// tuck to its tab nor open to its panel. The overlays have no frame, so the
+/// user still cannot drag their size there.
+const OVERLAY_RESIZABLE: bool = cfg!(target_os = "linux");
+
+/// A Linux desktop session run by a Wayland compositor. Under Wayland an app
+/// may neither place its own windows nor read the pointer outside of them.
+#[cfg(target_os = "linux")]
+pub(crate) fn wayland_session() -> bool {
+    std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || std::env::var("XDG_SESSION_TYPE").is_ok_and(|kind| kind == "wayland")
+}
+
+/// Whether each overlay was last placed open (true) or tucked (false). On
+/// Linux the window's size is only known once the window manager has applied
+/// it, so reading it back right after a move gives the previous state.
+#[derive(Default)]
+struct PlacementState(std::sync::Mutex<std::collections::HashMap<String, bool>>);
+
 /// Tuck to the rounded tab at the selected edge.
 #[tauri::command]
 async fn tuck_window(window: WebviewWindow, position: String, monitor_index: Option<usize>) -> Result<(), String> {
@@ -309,25 +345,134 @@ fn place_overlay(window: WebviewWindow, position: String, monitor_index: Option<
     let scale = monitor.scale_factor();
     let frame = layout::frame(get_work_area(&monitor), scale, edge, expanded);
     proximity::pause(&window)?;
-    // Tuck before moving; expand after moving so it stays on its monitor.
-    if !expanded {
-        window.set_size(tauri::PhysicalSize::new(frame.width, frame.height)).map_err(|e| e.to_string())?;
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Tuck before moving; expand after moving so it stays on its monitor.
+        if !expanded {
+            window.set_size(tauri::PhysicalSize::new(frame.width, frame.height)).map_err(|e| e.to_string())?;
+        }
+        window.set_position(PhysicalPosition::new(frame.x, frame.y)).map_err(|e| e.to_string())?;
+        if expanded {
+            window.set_size(tauri::PhysicalSize::new(frame.width, frame.height)).map_err(|e| e.to_string())?;
+        }
     }
-    window.set_position(PhysicalPosition::new(frame.x, frame.y)).map_err(|e| e.to_string())?;
-    if expanded {
+    #[cfg(target_os = "linux")]
+    {
+        // GTK keeps the size it last asked for; it must match the frame. A
+        // hidden window takes size and position when it is shown, in order
+        // with the `show()` that follows.
         window.set_size(tauri::PhysicalSize::new(frame.width, frame.height)).map_err(|e| e.to_string())?;
+        if window.is_visible().unwrap_or(false) {
+            move_resize_at_once(&window, frame);
+        } else {
+            window.set_position(PhysicalPosition::new(frame.x, frame.y)).map_err(|e| e.to_string())?;
+        }
     }
     trigger_region::apply(&window, scale, edge, expanded)?;
+    // The tab's rectangle is the frame just set, not a read-back: GTK
+    // reports a new position only after the window manager applied it.
     if expanded { proximity::expanded(&window)?; }
-    else { proximity::tucked(&window, &monitor)?; }
+    else { proximity::tucked(&window, &monitor, frame)?; }
+    if let Some(state) = window.app_handle().try_state::<PlacementState>() {
+        if let Ok(mut placed) = state.0.lock() {
+            placed.insert(window.label().to_string(), expanded);
+        }
+    }
     // Correct placement also counts while proximity intentionally hides it.
     mark_revealed(&window);
     Ok(())
 }
 
+/// The window manager keeps a window inside the work area when the app moves
+/// it, and GTK sends a resize only at its next layout pass, after the move. A
+/// full-height panel moved down to its tab position therefore bounced back to
+/// the top of the screen, and a full-width top panel to the left edge. One
+/// combined request lets the window manager judge the final rectangle, and
+/// the pointer on the tab never ends up outside a half-moved window.
+#[cfg(target_os = "linux")]
+fn move_resize_at_once(window: &WebviewWindow, frame: layout::Frame) {
+    let result = window.with_webview(move |platform| {
+        use gtk::prelude::*;
+        let Some(toplevel) = platform.inner().toplevel() else { return };
+        let Some(surface) = toplevel.window() else { return };
+        // GDK takes logical pixels; the frame is physical.
+        let scale = f64::from(toplevel.scale_factor().max(1));
+        let logical = |value: f64| (value / scale).round() as i32;
+        surface.move_resize(
+            logical(f64::from(frame.x)),
+            logical(f64::from(frame.y)),
+            logical(f64::from(frame.width)),
+            logical(f64::from(frame.height)),
+        );
+    });
+    if let Err(e) = result {
+        log::warn!("hud: placing '{}' failed: {e}", window.label());
+    }
+}
+
+/// XWayland reports a pointer that moves on to another surface at its last
+/// position inside the window, so WebKitGTK never fires the page's
+/// `mouseleave` and a panel opened by hovering stayed open. GTK's own
+/// leave-notify still arrives: forward it to the page.
+#[cfg(target_os = "linux")]
+fn forward_pointer_leave(window: &WebviewWindow) {
+    use tauri::Emitter;
+    let target = window.clone();
+    let result = window.with_webview(move |platform| {
+        use gtk::gdk::{CrossingMode, NotifyType};
+        use gtk::prelude::*;
+        let Some(toplevel) = platform.inner().toplevel() else { return };
+        let own = toplevel.downgrade();
+        toplevel.connect_leave_notify_event(move |_, event| {
+            // Grabs (menus, select popups) and moves into a child window are
+            // not the pointer leaving the overlay.
+            if event.mode() != CrossingMode::Normal || event.detail() == NotifyType::Inferior {
+                return gtk::glib::Propagation::Proceed;
+            }
+            // Resizing the window under a resting pointer reports a leave as
+            // well (open the panel, it closes at once). Once the window
+            // manager has settled, the pointer is still over this window.
+            let target = target.clone();
+            let own = own.clone();
+            gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(50), move || {
+                if own.upgrade().is_some_and(|own| pointer_over(&own)) {
+                    return;
+                }
+                if let Err(e) = target.emit_to(target.label(), "hud:pointer-left", ()) {
+                    log::warn!("hud: pointer-left for '{}' failed: {e}", target.label());
+                }
+            });
+            gtk::glib::Propagation::Proceed
+        });
+    });
+    if let Err(e) = result {
+        log::warn!("hud: watching the pointer of '{}' failed: {e}", window.label());
+    }
+}
+
+/// Whether the pointer is over `widget`'s window right now. A pointer on a
+/// surface XWayland does not own (a Wayland app, the shell) reads as outside.
+#[cfg(target_os = "linux")]
+fn pointer_over(widget: &gtk::Widget) -> bool {
+    use gtk::prelude::*;
+    let Some(own) = widget.window() else { return false };
+    gtk::gdk::Display::default()
+        .and_then(|display| display.default_seat())
+        .and_then(|seat| seat.pointer())
+        .and_then(|pointer| pointer.window_at_position().0)
+        .is_some_and(|under| under.toplevel() == own)
+}
+
 /// Check if window is tucked
 #[tauri::command]
 async fn is_window_tucked(window: WebviewWindow) -> Result<bool, String> {
+    let placed = window
+        .app_handle()
+        .try_state::<PlacementState>()
+        .and_then(|state| state.0.lock().ok()?.get(window.label()).copied());
+    if let Some(expanded) = placed {
+        return Ok(!expanded);
+    }
     let monitor = window.current_monitor()
         .map_err(|e| e.to_string())?
         .ok_or("No monitor found")?;
@@ -1045,7 +1190,7 @@ async fn open_color_picker_overlay(app: tauri::AppHandle, state: State<'_, Picke
         .decorations(false)
         .always_on_top(true)
         .skip_taskbar(true)
-        .resizable(false)
+        .resizable(OVERLAY_RESIZABLE)
         .transparent(true)
         .visible(false)
         .build()
@@ -1222,7 +1367,7 @@ async fn create_dual_window(app: tauri::AppHandle, monitor_index: Option<usize>)
     let window = WebviewWindowBuilder::new(&app, "dual-right", WebviewUrl::App("/hud".into()))
         .title("QuantHUD Right")
         .inner_size(TOTAL_WIDTH as f64, 900.0)
-        .resizable(false)
+        .resizable(OVERLAY_RESIZABLE)
         .decorations(false)
         .always_on_top(true)
         .skip_taskbar(true)
@@ -1237,6 +1382,8 @@ async fn create_dual_window(app: tauri::AppHandle, monitor_index: Option<usize>)
         .map_err(|e| format!("Failed to create dual window: {}", e))?;
 
     proximity::register(&window)?;
+    #[cfg(target_os = "linux")]
+    forward_pointer_leave(&window);
     watch_renderer(&window);
     resilience::guard(&window);
     watch_first_reveal(app.clone(), "dual-right");
@@ -1807,7 +1954,7 @@ fn create_hud_window(app: &tauri::AppHandle) -> Result<(), String> {
     )
     .title("QuantHUD")
     .inner_size(340.0, 900.0)
-    .resizable(false)
+    .resizable(OVERLAY_RESIZABLE)
     .decorations(false)
     .always_on_top(true)
     .skip_taskbar(true)
@@ -1831,6 +1978,8 @@ fn create_hud_window(app: &tauri::AppHandle) -> Result<(), String> {
     .map_err(|e| format!("failed to create the HUD window: {e}"))?;
 
     proximity::register(&window)?;
+    #[cfg(target_os = "linux")]
+    forward_pointer_leave(&window);
     watch_renderer(&window);
     resilience::guard(&window);
     watch_first_reveal(app.clone(), HUD_WINDOW);
@@ -1904,9 +2053,24 @@ pub fn init() -> TauriPlugin<Wry> {
         std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", args);
     }
 
+    // Linux under Wayland: the compositor places every window itself and
+    // ignores "stay on top", so the edge overlay landed wherever the
+    // compositor put it. Through XWayland an app may place its windows
+    // and keep them on top, so GTK starts there — process-wide, before the
+    // event loop opens the display. A GDK_BACKEND set on purpose wins, and
+    // "x11,wayland" still starts natively where XWayland is missing.
+    #[cfg(target_os = "linux")]
+    if wayland_session()
+        && std::env::var_os("DISPLAY").is_some()
+        && std::env::var_os("GDK_BACKEND").is_none()
+    {
+        std::env::set_var("GDK_BACKEND", "x11,wayland");
+    }
+
     Builder::<Wry>::new("hud")
         .setup(|app, _api| {
             app.manage(RegionState(Mutex::new(None)));
+            app.manage(PlacementState::default());
             app.manage(PickedColorState(Mutex::new(None)));
             app.manage(ScreenshotPreviewState(Mutex::new(None)));
             app.manage(RevealState(Default::default()));
