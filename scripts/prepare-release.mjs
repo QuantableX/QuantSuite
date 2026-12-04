@@ -27,12 +27,20 @@ export function prepareRelease(input, output, version, repo = 'QuantableX/QuantS
   }
   const windows = asset(/_x64-setup\.exe$/i)
   const mac = asset(/\.app\.tar\.gz$/i)
-  const linux = asset(/_amd64\.AppImage$/i)
+  const appImage = asset(/_amd64\.AppImage$/i)
+  const deb = asset(/_amd64\.deb$/i)
+  const rpm = asset(/\.x86_64\.rpm$/i)
   const manifest = {
     version,
     notes: `QuantSuite ${version}. See https://github.com/${repo}/releases/tag/v${version} for release notes.`,
     pub_date: new Date().toISOString(),
-    platforms: { 'windows-x86_64': windows, 'darwin-aarch64': mac, 'darwin-x86_64': mac, 'linux-x86_64': linux },
+    // The updater looks up `linux-x86_64-<bundle type>` before `linux-x86_64`, so a
+    // .deb or .rpm installation updates with its own package; a .deb installation
+    // offered the AppImage fails with "update is not a valid deb package".
+    platforms: {
+      'windows-x86_64': windows, 'darwin-aarch64': mac, 'darwin-x86_64': mac,
+      'linux-x86_64': appImage, 'linux-x86_64-deb': deb, 'linux-x86_64-rpm': rpm,
+    },
   }
   mkdirSync(output, { recursive: true })
   for (const path of assets) copyFileSync(path, resolve(output, basename(path)))

@@ -21,9 +21,9 @@ QuantSuite checks for updates once at every start. When one is available, a
 download button appears next to the settings button on the home screen; it
 installs the update and restarts. **Settings → General** shows the installed
 version and **Check for updates**. Save your work before installing. Updates are signed and apply to the entire suite;
-individual modules do not check their former repositories. Linux automatic
-updates require the AppImage installation; package-manager installations can
-install the new `.deb` or `.rpm` from Releases.
+individual modules do not check their former repositories. On Linux the
+AppImage, `.deb` and `.rpm` installations each update with their own package;
+`.deb` and `.rpm` updates ask for your password.
 
 The initial builds do not have commercial Windows signing or Apple notarization.
 Operating systems may display their usual first-run security prompts. Update
