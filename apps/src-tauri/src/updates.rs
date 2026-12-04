@@ -104,5 +104,9 @@ pub async fn suite_install_update(
         )
         .await
         .map_err(|e| e.to_string())?;
+    // The renderers would otherwise hit WebKit's exit-time EGL crash (see
+    // `end_web_processes`) and Ubuntu would report it right after the update.
+    #[cfg(target_os = "linux")]
+    qs_core::shutdown::end_web_processes(&app);
     app.restart();
 }

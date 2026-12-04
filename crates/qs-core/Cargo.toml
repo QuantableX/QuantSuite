@@ -57,6 +57,11 @@ fs4 = { version = "0.13", features = ["sync"] }
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.6"
 
+# `shutdown` ends the WebKit renderers before exit (`terminate_web_process`,
+# WebKitGTK 2.34+). Same crate wry uses; it enables v2_40 itself.
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit2gtk = { version = "2.0", features = ["v2_34"] }
+
 # New code: held to the full lint gate (see workspace root).
 [lints]
 workspace = true

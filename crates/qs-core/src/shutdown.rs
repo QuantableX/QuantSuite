@@ -61,6 +61,34 @@ pub fn quit<R: Runtime>(app: &AppHandle<R>) {
         }
     }
 
+    // 3. Linux: end the WebKit renderers before the process exits. The
+    //    databases are flushed, so the pages have nothing left to save.
+    #[cfg(target_os = "linux")]
+    end_web_processes(app);
+
     log::info!("shutdown: complete");
     app.exit(0);
+}
+
+/// A WebKitGTK renderer that exits normally destroys its EGL display and GL
+/// contexts in exit handlers and thread-local destructors, which race Mesa's
+/// own atexit teardown (WebKit bug 303336, open). On Ubuntu 26.10 with
+/// WebKitGTK 2.52.6 and Mesa 26.2 the renderer aborted after Quit with
+/// "free(): corrupted unsorted chunks" and Ubuntu showed its crash dialog.
+///
+/// Call it last, right before the app exits or restarts: each renderer is ended
+/// (SIGKILL) before it reaches that cleanup, so the page must have no work left.
+/// From the main thread (tray Quit) `with_webview` runs at once; from a command
+/// thread it is queued on the event loop ahead of the exit request that
+/// `app.exit` or `app.restart` sends next.
+#[cfg(target_os = "linux")]
+pub fn end_web_processes<R: Runtime>(app: &AppHandle<R>) {
+    use webkit2gtk::WebViewExt;
+    for (label, webview) in app.webviews() {
+        if let Err(e) =
+            webview.with_webview(|platform| platform.inner().terminate_web_process())
+        {
+            log::warn!("shutdown: could not end the renderer of '{label}': {e}");
+        }
+    }
 }
