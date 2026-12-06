@@ -1051,6 +1051,14 @@ evaluation — declares `timeoutSecs` (1–3600) in its manifest entry: an allow
 call then waits that long, a prompted one 300 s plus that long. Without it the
 command keeps running after the leash, and its result is lost to the agent.
 
+Every argument an agent sends must be declared in the capability's
+`inputSchema`. Local models behind LM Studio send only declared arguments: a
+capability without a schema reaches them as `properties: {}`, and every call
+arrives empty (observed with Qwen4 on 2026-12-07). `npm run check:schemas`
+(part of `npm run check`) compares each capability with the signature of its
+Tauri command (names, required, types, one level of struct fields); deliberate
+gaps are listed with a reason in `scripts/check-capability-schemas.mjs`.
+
 QuantMCP's existing approval machinery (`get_approval_mode`, `set_approval_mode`)
 becomes suite-wide policy. Every invocation emits `mcp.tool.invoked`, so
 QuantControl's mission-control view shows agent activity across all modules in

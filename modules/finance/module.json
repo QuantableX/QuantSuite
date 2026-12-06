@@ -38,7 +38,28 @@
       "name": "create_item",
       "command": "plugin:finance|create_item",
       "description": "Add a recurring line to the plan. Plans money; it never moves any.",
-      "sideEffects": "write"
+      "sideEffects": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "item": {
+            "type": "object",
+            "description": "The plan line.",
+            "properties": {
+              "kind": { "type": "string", "enum": ["income", "saving", "expense"] },
+              "name": { "type": "string", "description": "What the line is, e.g. Rent." },
+              "amountCents": { "type": "integer", "description": "Cents per occurrence, not per month: 120000 is 1,200.00." },
+              "everyMonths": { "type": "integer", "description": "How often it recurs: 1 = monthly (default), 3 = quarterly, 12 = yearly." },
+              "notes": { "type": "string" },
+              "targetCents": { "type": "integer", "description": "Saving lines only: the goal in cents." }
+            },
+            "required": ["kind", "name", "amountCents"],
+            "additionalProperties": false
+          }
+        },
+        "required": ["item"],
+        "additionalProperties": false
+      }
     }
   ],
   "remote": {
