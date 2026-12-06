@@ -34,7 +34,7 @@ export interface PromptCard {
 /**
  * The first message of a thread started from a card: the card itself, then
  * the workflow — a workspace card is claimed (its own branch and worktree),
- * a General card moves through the columns (AGENT.md §4).
+ * a General card moves through the columns (AGENTS.md §4).
  */
 export function cardPrompt(card: PromptCard, boardLabel: string): string {
   const head = `Work on the kanban card "${card.title.trim()}" (card ${card.id}, ${boardLabel} board).`

@@ -327,7 +327,7 @@ onUnmounted(() => {
           </button>
         </div>
 
-        <!-- General: global AGENT.md — valid for all workspaces, not a registry entry -->
+        <!-- General: global AGENTS.md — valid for all workspaces, not a registry entry -->
         <div class="general-wrap">
           <div
             class="project-item"

@@ -1,4 +1,5 @@
 use std::str::FromStr;
+use crate::agent_files;
 use crate::config_gen;
 use crate::indexing;
 use crate::kanban_db::{CardPriority, KanbanCard, KanbanColumn, KanbanDb};
@@ -355,7 +356,7 @@ async fn report_progress(state: &McpServerState, session_id: Option<&str>, folde
 
 // is_memory_tool is gone (2026-08-31): persistent memory is QuantMemory now —
 // the `quantsuite.memory.*` capability tools served from the bridge catalogue.
-// is_concept_tool is gone too (2026-08-31): AgentOS is AGENT.md only; existing
+// is_concept_tool is gone too (2026-08-31): AgentOS is AGENTS.md only; existing
 // CONCEPT.md files stay on disk untouched.
 
 fn is_kanban_tool(name: &str) -> bool {
@@ -389,7 +390,7 @@ enum ToolFamily {
     /// The code index (`search_code`, `index_codebase`, ...) and
     /// `get_instructions`.
     Codebase,
-    /// AgentOS: the AGENT.md instruction tools.
+    /// AgentOS: the AGENTS.md instruction tools.
     Agent,
     /// Agent worktrees (docs/PLAN-WORKTREES.md).
     Worktree,
@@ -840,27 +841,16 @@ fn get_optional_i64(arguments: &Value, key: &str, default: i64) -> Result<i64, S
 }
 
 // ---------------------------------------------------------------------------
-// AGENT.md helpers
+// AGENTS.md helpers (file names and the legacy AGENT.md: `agent_files`)
 // ---------------------------------------------------------------------------
 
-/// Get the global AGENT.md path: ~/.quantmcp/AGENT.md
-fn get_global_agent_md_path() -> PathBuf {
-    let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
-    home.join(".quantmcp").join("AGENT.md")
-}
-
-/// Get the project-level AGENT.md path: <project_root>/AGENT.md
-fn get_project_agent_md_path(project_path: &str) -> PathBuf {
-    PathBuf::from(project_path).join("AGENT.md")
-}
-
-/// Read an AGENT.md file from a given path, returning empty string if it doesn't exist.
-fn read_agent_md_file(path: &PathBuf) -> String {
+/// Read an AGENTS.md file from a given path, returning empty string if it doesn't exist.
+fn read_agent_md_file(path: &std::path::Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
-/// Write content to an AGENT.md file, creating parent dirs as needed.
-fn write_agent_md_file(path: &PathBuf, content: &str) -> Result<(), String> {
+/// Write content to an AGENTS.md file in place, creating parent dirs as needed.
+fn write_agent_md_file(path: &std::path::Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create directory {}: {}", parent.display(), e))?;
@@ -869,30 +859,30 @@ fn write_agent_md_file(path: &PathBuf, content: &str) -> Result<(), String> {
         .map_err(|e| format!("Failed to write {}: {}", path.display(), e))
 }
 
-/// Default AGENT.md template for global scope (public for Tauri commands)
+/// Default AGENTS.md template for global scope (public for Tauri commands)
 pub fn default_global_agent_md_template() -> String {
     default_global_agent_md()
 }
 
-/// Default AGENT.md template for project scope (public for Tauri commands)
+/// Default AGENTS.md template for project scope (public for Tauri commands)
 pub fn default_project_agent_md_template(project_name: &str) -> String {
     default_project_agent_md(project_name)
 }
 
-/// The default global AGENT.md: the operator's standing brief for every
+/// The default global AGENTS.md: the operator's standing brief for every
 /// agent in every workspace — how QuantMCP and its tools are used. Kept as
 /// a markdown file next to the crate so the tab's "Initialize with
 /// Template", `init_agent_md` and `get_instructions` serve one text.
 fn default_global_agent_md() -> String {
-    include_str!("../templates/AGENT.global.md").to_string()
+    include_str!("../templates/AGENTS.global.md").to_string()
 }
 
-/// Default AGENT.md template for project scope
+/// Default AGENTS.md template for project scope
 fn default_project_agent_md(project_name: &str) -> String {
     format!(
         r#"# Project Agent Instructions — {}
 
-These rules are specific to the {} workspace. They ADD to the global AGENT.md
+These rules are specific to the {} workspace. They ADD to the global AGENTS.md
 (General → AgentOS in QuantMCP), which applies here in full and is never
 overridden by this file.
 
@@ -914,7 +904,7 @@ overridden by this file.
     )
 }
 
-/// Read and merge AGENT.md content from all scopes: the global file first,
+/// Read and merge AGENTS.md content from all scopes: the global file first,
 /// then the workspace's. Each section is labelled, and the workspace label
 /// says what the merge means — the project file ADDS rules to the global
 /// ones and never overrides them — so an agent reading the text cannot
@@ -935,7 +925,7 @@ fn read_scoped_agent_instructions(project_path: Option<&str>, include_global: bo
 
     // Global scope
     if include_global {
-        let global_path = get_global_agent_md_path();
+        let global_path = agent_files::global_read_path();
         let global_content = read_agent_md_file(&global_path);
         let global_content = if global_content.trim().is_empty() {
             default_global_agent_md()
@@ -943,26 +933,36 @@ fn read_scoped_agent_instructions(project_path: Option<&str>, include_global: bo
             global_content
         };
         sections.push(format!(
-            "─── Global AGENT.md — every workspace, every agent ───\n\n{}",
+            "─── Global AGENTS.md — every workspace, every agent ───\n\n{}",
             global_content.trim()
         ));
     } else {
-        sections.push("Global AGENT.md omitted because include_global=false: continue following the complete global brief already in your startup context. If it was not loaded or the source changed, call get_instructions with include_global=true.".into());
+        sections.push("Global AGENTS.md omitted because include_global=false: continue following the complete global brief already in your startup context. If it was not loaded or the source changed, call get_instructions with include_global=true.".into());
     }
 
     // Project scope
     if let Some(proj_path) = project_path {
-        let project_path_buf = get_project_agent_md_path(proj_path);
+        let dir = std::path::Path::new(proj_path);
+        let project_path_buf = agent_files::read_path(dir);
         let project_content = read_agent_md_file(&project_path_buf);
         if !project_content.trim().is_empty() {
-            let name = std::path::Path::new(proj_path)
+            let name = dir
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or(proj_path);
+            let file = project_path_buf.file_name().and_then(|n| n.to_str()).unwrap_or(agent_files::FILE);
             sections.push(format!(
-                "─── Workspace AGENT.md: {} — adds project rules to the global ones above; both apply in full, and this file never overrides the global one ───\n\n{}",
+                "─── Workspace {file}: {} — adds project rules to the global ones above; both apply in full, and this file never overrides the global one ───\n\n{}",
                 name,
                 project_content.trim()
+            ));
+        }
+        if let Some(legacy) = agent_files::legacy_beside(dir) {
+            sections.push(format!(
+                "Note: {} still exists next to {}. AgentOS reads only {}; merge what the old file adds and delete it.",
+                legacy.display(),
+                agent_files::FILE,
+                agent_files::FILE
             ));
         }
     }
@@ -971,14 +971,14 @@ fn read_scoped_agent_instructions(project_path: Option<&str>, include_global: bo
 }
 
 /// Keep the MCP `initialize.instructions` brief: some clients repeat it in
-/// every tool description. The full global and workspace AGENT.md content is
+/// every tool description. The full global and workspace AGENTS.md content is
 /// returned by `get_instructions`, with optional omission of an already-loaded
 /// global brief.
 fn server_instructions(instructions_enabled: bool) -> String {
     if !instructions_enabled {
         return "Only tools in tools/list are enabled. Tool availability is controlled in QuantMCP > Tools.".into();
     }
-    "Call get_instructions now, before any other QuantMCP tool, with cwd set to your working folder. If the full global AGENT.md is already in startup context, pass include_global=false. It still returns workspace rules, index status and memory guidance. Follow the loaded instructions.".into()
+    "Call get_instructions now, before any other QuantMCP tool, with cwd set to your working folder. If the full global AGENTS.md is already in startup context, pass include_global=false. It still returns workspace rules, index status and memory guidance. Follow the loaded instructions.".into()
 }
 
 /// The project folder an agentos call means. An explicit
@@ -1006,11 +1006,11 @@ async fn execute_agent_tool(
 
             match scope.as_str() {
                 "global" => {
-                    let path = get_global_agent_md_path();
+                    let path = agent_files::global_read_path();
                     let content = read_agent_md_file(&path);
                     if content.trim().is_empty() {
                         Ok(format!(
-                            "No global AGENT.md found at {}. Use init_agent_md to create one.",
+                            "No global AGENTS.md found at {}. Use init_agent_md to create one.",
                             path.display()
                         ))
                     } else {
@@ -1019,11 +1019,11 @@ async fn execute_agent_tool(
                 }
                 "project" => {
                     let proj = agentos_project_path(app, arguments)?;
-                    let path = get_project_agent_md_path(&proj);
+                    let path = agent_files::read_path(std::path::Path::new(&proj));
                     let content = read_agent_md_file(&path);
                     if content.trim().is_empty() {
                         Ok(format!(
-                            "No project AGENT.md found at {}. Use init_agent_md to create one.",
+                            "No project AGENTS.md found at {}. Use init_agent_md to create one.",
                             path.display()
                         ))
                     } else {
@@ -1037,7 +1037,7 @@ async fn execute_agent_tool(
                     );
                     if merged.trim().is_empty() {
                         Ok(
-                            "No AGENT.md instructions found. Use init_agent_md to create one."
+                            "No AGENTS.md instructions found. Use init_agent_md to create one."
                                 .to_string(),
                         )
                     } else {
@@ -1050,18 +1050,19 @@ async fn execute_agent_tool(
             let scope = get_required_string(arguments, "scope")?;
             let content = get_required_string(arguments, "content")?;
 
+            // Writing moves a workspace's legacy AGENT.md to AGENTS.md first.
             let path = match scope.as_str() {
-                "global" => get_global_agent_md_path(),
+                "global" => agent_files::global_path(),
                 "project" => {
                     let proj = agentos_project_path(app, arguments)?;
-                    get_project_agent_md_path(&proj)
+                    agent_files::write_path(std::path::Path::new(&proj))?
                 }
                 _ => return Err(format!("Invalid scope '{}'. Use: global or project.", scope)),
             };
 
             write_agent_md_file(&path, &content)?;
             Ok(format!(
-                "AGENT.md updated successfully.\n  Scope: {}\n  Path: {}",
+                "AGENTS.md updated successfully.\n  Scope: {}\n  Path: {}",
                 scope,
                 path.display()
             ))
@@ -1069,33 +1070,34 @@ async fn execute_agent_tool(
         "init_agent_md" => {
             let scope = get_required_string(arguments, "scope")?;
 
-            let (path, default_content) = match scope.as_str() {
-                "global" => (get_global_agent_md_path(), default_global_agent_md()),
+            // A legacy AGENT.md counts as existing: init never moves or replaces it.
+            let (existing, dir, default_content) = match scope.as_str() {
+                "global" => (agent_files::global_read_path(), agent_files::global_dir(), default_global_agent_md()),
                 "project" => {
                     let proj = agentos_project_path(app, arguments)?;
-                    let proj_name = std::path::Path::new(&proj)
+                    let dir = PathBuf::from(&proj);
+                    let proj_name = dir
                         .file_name()
                         .and_then(|n| n.to_str())
                         .unwrap_or("Project")
                         .to_string();
-                    (
-                        get_project_agent_md_path(&proj),
-                        default_project_agent_md(&proj_name),
-                    )
+                    (agent_files::read_path(&dir), dir, default_project_agent_md(&proj_name))
                 }
                 _ => return Err(format!("Invalid scope '{}'. Use: global or project.", scope)),
             };
 
-            if path.exists() {
+            if existing.exists() {
                 return Ok(format!(
-                    "AGENT.md already exists at {}. Use update_agent_instructions to modify it.",
-                    path.display()
+                    "{} already exists at {}. Use update_agent_instructions to modify it.",
+                    agent_files::FILE,
+                    existing.display()
                 ));
             }
 
+            let path = dir.join(agent_files::FILE);
             write_agent_md_file(&path, &default_content)?;
             Ok(format!(
-                "AGENT.md initialized successfully.\n  Scope: {}\n  Path: {}\n  Template written with default instructions.",
+                "AGENTS.md initialized successfully.\n  Scope: {}\n  Path: {}\n  Template written with default instructions.",
                 scope,
                 path.display()
             ))
@@ -1790,7 +1792,7 @@ async fn execute_codebase_tool(
             let mut lines = vec![
                 "You are connected to QuantSuite. One workspace model spans everything:".to_string(),
                 "a workspace is a registered project folder, and the code index, the kanban".to_string(),
-                "board, persistent memory (QuantMemory) and AGENT.md all key off".to_string(),
+                "board, persistent memory (QuantMemory) and AGENTS.md all key off".to_string(),
                 "the same registry. Tools take an optional `workspace` argument (name, entity".to_string(),
                 "id, or folder path — case-insensitive); omit it to mean the workspace of the".to_string(),
                 "folder you work in. The selection in the app never affects you.".to_string(),
@@ -1851,7 +1853,7 @@ async fn execute_codebase_tool(
                 read_session_agent_instructions(session_ws.as_ref().map(|w| w.path.as_str()), arguments);
             if !agent_instructions.trim().is_empty() {
                 lines.push("".to_string());
-                lines.push("─── Agent Instructions (from AGENT.md) ───".to_string());
+                lines.push("─── Agent Instructions (from AGENTS.md) ───".to_string());
                 lines.push("IMPORTANT: You MUST read and follow ALL instructions below. These are set by the project owner and take priority over defaults.".to_string());
                 lines.push("".to_string());
                 lines.push(agent_instructions);
@@ -3429,7 +3431,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// The default global AGENT.md is the brief every agent gets: it has to
+    /// The default global AGENTS.md is the brief every agent gets: it has to
     /// explain each tool family, so a template edit that drops a section
     /// fails here before it reaches a session.
     #[test]
@@ -3452,7 +3454,7 @@ mod tests {
             "`update_agent_instructions`",
             "## 10. Quick reference",
         ] {
-            assert!(brief.contains(needle), "global AGENT.md template lost: {needle}");
+            assert!(brief.contains(needle), "global AGENTS.md template lost: {needle}");
         }
     }
 
@@ -3462,19 +3464,19 @@ mod tests {
     fn merged_instructions_label_global_first_then_workspace_as_addition() {
         let dir = std::env::temp_dir().join(format!("qs-agent-md-merge-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("AGENT.md"), "# Project rules\n\nPROJECT-MARKER\n").unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "# Project rules\n\nPROJECT-MARKER\n").unwrap();
         let merged = read_merged_agent_instructions(Some(dir.to_str().unwrap()));
         let _ = std::fs::remove_dir_all(&dir);
 
         let ws_header = format!(
-            "─── Workspace AGENT.md: {} — adds project rules to the global ones above",
+            "─── Workspace AGENTS.md: {} — adds project rules to the global ones above",
             dir.file_name().unwrap().to_str().unwrap()
         );
         assert!(merged.contains(&ws_header), "{merged}");
         assert!(merged.contains("never overrides the global one"));
         assert!(merged.contains("PROJECT-MARKER"));
         // The default global template applies when no global file exists.
-        assert!(merged.starts_with("─── Global AGENT.md — every workspace, every agent ───"));
+        assert!(merged.starts_with("─── Global AGENTS.md — every workspace, every agent ───"));
         assert!(merged.find("─── Global").unwrap() < merged.find("─── Workspace").unwrap());
     }
 
@@ -3482,21 +3484,21 @@ mod tests {
     fn session_instructions_omit_only_explicitly_loaded_global_rules() {
         let dir = std::env::temp_dir().join(format!("qs-agent-md-session-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("AGENT.md"), "# Project rules\n\nPROJECT-MARKER\n").unwrap();
+        std::fs::write(dir.join("AGENTS.md"), "# Project rules\n\nPROJECT-MARKER\n").unwrap();
         let path = Some(dir.to_str().unwrap());
         let full = read_merged_agent_instructions(path);
         for args in [json!({}), json!({"include_global": true}), json!({"include_global": "false"}), json!({"include_global": null})] {
             assert_eq!(read_session_agent_instructions(path, &args), full);
         }
         let compact = read_session_agent_instructions(path, &json!({"include_global": false}));
-        assert!(compact.contains("Global AGENT.md omitted"));
+        assert!(compact.contains("Global AGENTS.md omitted"));
         assert!(compact.contains("PROJECT-MARKER"));
         assert!(compact.contains("never overrides the global one"));
-        assert!(!compact.contains("─── Global AGENT.md —"));
+        assert!(!compact.contains("─── Global AGENTS.md —"));
         assert!(compact.len() < full.len());
         // Missing project files and General-only sessions still explain the
         // omission and how to retrieve the full brief.
-        std::fs::remove_file(dir.join("AGENT.md")).unwrap();
+        std::fs::remove_file(dir.join("AGENTS.md")).unwrap();
         let no_project = read_session_agent_instructions(path, &json!({"include_global": false}));
         assert_eq!(no_project, read_session_agent_instructions(None, &json!({"include_global": false})));
         assert!(no_project.contains("include_global=true"));
@@ -3570,7 +3572,7 @@ mod tests {
     fn server_instructions_point_at_get_instructions() {
         let brief = server_instructions(true);
         assert!(brief.contains("Call get_instructions now"));
-        assert!(brief.contains("AGENT.md"));
+        assert!(brief.contains("AGENTS.md"));
         assert!(brief.len() < 300, "initialize instructions grew: {} bytes", brief.len());
         assert!(!brief.contains("# QuantMCP — Global Agent Instructions"));
     }

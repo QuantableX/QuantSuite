@@ -3,8 +3,8 @@ import { qs, useShortcuts } from '@quantsuite/core'
 import AgentRecipients from './AgentRecipients.vue'
 import type { AgentRecipient, CustomRecipient } from '../types/agentRecipients'
 
-// AGENT.md editor for one target: the global file (~/.quantmcp/AGENT.md) when
-// `workspacePath` is null, otherwise <workspace>/AGENT.md. Concept.md is gone
+// AGENTS.md editor for one target: the global file (~/.quantmcp/AGENTS.md) when
+// `workspacePath` is null, otherwise <workspace>/AGENTS.md. Concept.md is gone
 // (2026-08-31) — AgentOS is Agent.md only.
 const props = defineProps<{
   workspacePath: string | null
@@ -31,7 +31,7 @@ const isGlobal = computed(() => props.workspacePath === null)
 const hint = computed(() =>
   isGlobal.value
     ? 'Your shared instructions for every workspace. Import updates into your chosen agents, then start a new session.'
-    : 'Workspace-specific agent instructions. Stored at <workspace>/AGENT.md',
+    : 'Workspace-specific agent instructions. Stored at <workspace>/AGENTS.md',
 )
 
 // Target switches can overlap: a token marks the newest request, older ones
@@ -129,7 +129,7 @@ async function loadState() {
     content.value = text
   } catch (e) {
     if (token !== loadToken) return
-    console.error('Failed to load AGENT.md:', e)
+    console.error('Failed to load AGENTS.md:', e)
     content.value = ''
     fileExists.value = false
   } finally {
@@ -148,7 +148,7 @@ async function save() {
     dirty.value = false
     fileExists.value = true
   } catch (e) {
-    console.error('Failed to save AGENT.md:', e)
+    console.error('Failed to save AGENTS.md:', e)
   } finally {
     saving.value = false
   }
@@ -187,7 +187,7 @@ async function copyInstructions() {
   }
 }
 
-// "Reset to default": the global file goes back to the AGENT.md QuantSuite
+// "Reset to default": the global file goes back to the AGENTS.md QuantSuite
 // ships (the crate's template), so the operator can always return to a clean
 // version. Confirmed first — it discards every edit, unsaved ones included.
 const showResetConfirm = ref(false)
@@ -205,7 +205,7 @@ async function resetToDefault() {
     dirty.value = false
     fileExists.value = true
   } catch (e) {
-    console.error('Failed to reset AGENT.md:', e)
+    console.error('Failed to reset AGENTS.md:', e)
   } finally {
     saving.value = false
   }
@@ -220,7 +220,7 @@ async function initFile() {
     const result = await invoke<string>('plugin:mcp|init_agent_md', { scope, projectPath })
     if (result === 'created') await loadState()
   } catch (e) {
-    console.error('Failed to init AGENT.md:', e)
+    console.error('Failed to init AGENTS.md:', e)
   }
 }
 
@@ -256,7 +256,7 @@ onMounted(() => loadState())
           v-if="isGlobal && fileExists"
           class="btn-secondary btn-sm"
           :disabled="loading || saving || importing"
-          title="Replace this file with the AGENT.md QuantSuite ships"
+          title="Replace this file with the AGENTS.md QuantSuite ships"
           @click="showResetConfirm = true"
         >
           Reset to default
@@ -318,7 +318,7 @@ onMounted(() => loadState())
     </div>
 
     <div v-if="!fileExists && !loading" class="editor-empty">
-      <p class="empty-title">No AGENT.md file exists yet</p>
+      <p class="empty-title">No AGENTS.md file exists yet</p>
       <p class="empty-text">Create one with a default template to get started.</p>
       <button class="btn-primary" @click="initFile">
         Initialize with Template

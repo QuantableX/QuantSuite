@@ -1,26 +1,30 @@
 //! Claude Code loads every Markdown file in its user rules folder
 //! (`~/.claude/rules/`, or `CLAUDE_CONFIG_DIR/rules/`) in every session,
 //! whatever folder it starts in (observed on 2.1.283). So General AgentOS
-//! reaches Claude Code as `rules/AGENT.md` there, linked to
-//! `~/.quantmcp/AGENT.md` itself: no copy, no CLAUDE.md, no workspace, every
+//! reaches Claude Code as `rules/AGENTS.md` there, linked to
+//! `~/.quantmcp/AGENTS.md` itself: no copy, no CLAUDE.md, no workspace, every
 //! edit live.
 //!
-//! Earlier imports linked `AGENTS.md` into the folder above each registered
-//! workspace, and before that copied the brief into CLAUDE.md. Both go once
-//! the central link is in place.
+//! Earlier imports linked `rules/AGENT.md` (the brief's name until
+//! 2026-12-06), before that `AGENTS.md` into the folder above each registered
+//! workspace, and before that copied the brief into CLAUDE.md. All of them go
+//! once the central link is in place.
 use super::{read_optional, result, START, END};
 use crate::clients::{ClientSpec, ConnectResult, Outcome};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const FILE: &str = "AGENT.md";
+const FILE: &str = crate::agent_files::FILE;
+/// The rules link's name until 2026-12-06.
+const LEGACY_FILE: &str = crate::agent_files::LEGACY_FILE;
+/// The name of the links earlier imports put above each workspace.
 const OLD_FILE: &str = "AGENTS.md";
 
 pub(super) fn config_dir() -> Option<PathBuf> {
     super::env_path("CLAUDE_CONFIG_DIR").or_else(|| dirs::home_dir().map(|p| p.join(".claude")))
 }
 
-/// The one link: `rules/AGENT.md` in Claude Code's home.
+/// The one link: `rules/AGENTS.md` in Claude Code's home.
 pub(super) fn target() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("rules").join(FILE))
 }
@@ -71,6 +75,9 @@ pub(super) fn import(spec: &ClientSpec, source: &Path, target: &Path, workspaces
         Ok(None) => {}
         Err(e) => rows.push(result(spec, rows.len(), Outcome::Failed, e)),
     };
+    if let Some(rules) = target.parent() {
+        report(retire_legacy_rule(&rules.join(LEGACY_FILE), source));
+    }
     for link in old_links(workspaces) {
         report(retire_link(&link, source));
     }
@@ -101,8 +108,8 @@ fn install(target: &Path, source: &Path) -> Result<String, String> {
 
 /// A symbolic link where the system allows one — it survives an editor that
 /// saves by replacing the file — otherwise a hard link, which needs no rights
-/// and stays live because the suite writes AGENT.md in place.
-fn link(target: &Path, source: &Path) -> Result<&'static str, String> {
+/// and stays live because the suite writes AGENTS.md in place.
+pub(super) fn link(target: &Path, source: &Path) -> Result<&'static str, String> {
     #[cfg(windows)]
     let symlink = std::os::windows::fs::symlink_file(source, target);
     #[cfg(not(windows))]
@@ -116,7 +123,7 @@ fn link(target: &Path, source: &Path) -> Result<&'static str, String> {
 }
 
 /// Remove an `AGENTS.md` an earlier import linked above a workspace. Only a
-/// link to the source goes — removing a link leaves AGENT.md itself alone —
+/// link to the source goes — removing a link leaves AGENTS.md itself alone —
 /// and any other AGENTS.md stays. `None` when there is nothing to remove.
 fn retire_link(link: &Path, source: &Path) -> Result<Option<String>, String> {
     if link.symlink_metadata().is_err() || !same_file::is_same_file(link, source).unwrap_or(false) {
@@ -124,6 +131,26 @@ fn retire_link(link: &Path, source: &Path) -> Result<Option<String>, String> {
     }
     fs::remove_file(link)
         .map(|()| Some(format!("Removed {}: the link above a workspace is no longer needed.", link.display())))
+        .map_err(|e| format!("Cannot remove {}: {e}", link.display()))
+}
+
+/// Remove the `rules/AGENT.md` link an import before 2026-12-06 made: a hard
+/// link to the source, or a symbolic link to the source or to its old name
+/// (`.quantmcp/AGENT.md`, which may dangle once the brief was renamed).
+/// Anything else of that name stays.
+fn retire_legacy_rule(link: &Path, source: &Path) -> Result<Option<String>, String> {
+    let Ok(meta) = link.symlink_metadata() else {
+        return Ok(None);
+    };
+    let old_source = source.with_file_name(LEGACY_FILE);
+    let ours = same_file::is_same_file(link, source).unwrap_or(false)
+        || (meta.file_type().is_symlink()
+            && fs::read_link(link).is_ok_and(|to| to == source || to == old_source || to.ends_with(Path::new(".quantmcp").join(LEGACY_FILE))));
+    if !ours {
+        return Ok(None);
+    }
+    fs::remove_file(link)
+        .map(|()| Some(format!("Removed {}: replaced by {}.", link.display(), link.with_file_name(FILE).display())))
         .map_err(|e| format!("Cannot remove {}: {e}", link.display()))
 }
 
@@ -162,12 +189,12 @@ mod tests {
         assert_eq!(links, [root.join(OLD_FILE), root.join("other").join(OLD_FILE)]);
     }
 
-    /// The link is AGENT.md itself: in-place edits show through it, a second
+    /// The link is AGENTS.md itself: in-place edits show through it, a second
     /// import finds it up to date, and a foreign file is never touched.
     #[test]
     fn links_the_live_source_and_never_replaces_a_foreign_file() {
         let temp = Scratch::new();
-        let source = temp.0.join("home/.quantmcp/AGENT.md");
+        let source = temp.0.join("home/.quantmcp/AGENTS.md");
         fs::create_dir_all(source.parent().unwrap()).unwrap();
         fs::write(&source, "rules v1").unwrap();
         let target = temp.0.join("home/.claude/rules").join(FILE);
@@ -187,7 +214,7 @@ mod tests {
     #[test]
     fn retires_only_links_to_the_source() {
         let temp = Scratch::new();
-        let source = temp.0.join("AGENT.md");
+        let source = temp.0.join("AGENTS.md");
         fs::write(&source, "rules").unwrap();
         let ours = temp.0.join("projects").join(OLD_FILE);
         fs::create_dir_all(ours.parent().unwrap()).unwrap();
@@ -233,7 +260,7 @@ mod tests {
     #[test]
     fn imports_without_any_workspace_and_then_retires_the_old_setup() {
         let temp = Scratch::new();
-        let source = temp.0.join("AGENT.md");
+        let source = temp.0.join("AGENTS.md");
         fs::write(&source, "rules").unwrap();
         let spec = crate::clients::spec("claude-code").unwrap();
 
@@ -265,5 +292,32 @@ mod tests {
         assert!(rows[0].detail.starts_with("Up to date"));
         assert!(old.symlink_metadata().is_err());
         assert!(!claude_md.exists());
+    }
+
+    /// An import before 2026-12-06 linked `rules/AGENT.md`. The new import
+    /// links `rules/AGENTS.md` and then removes the old link, so Claude Code
+    /// does not load the brief twice; a foreign `AGENT.md` there stays.
+    #[test]
+    fn replaces_the_legacy_rules_link() {
+        let temp = Scratch::new();
+        let source = temp.0.join("home/.quantmcp/AGENTS.md");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, "rules").unwrap();
+        let rules = temp.0.join("claude/rules");
+        fs::create_dir_all(&rules).unwrap();
+        let legacy = rules.join(LEGACY_FILE);
+        fs::hard_link(&source, &legacy).unwrap();
+        let spec = crate::clients::spec("claude-code").unwrap();
+
+        let rows = import(spec, &source, &rules.join(FILE), &[], None);
+        assert_eq!(rows.len(), 2, "{:?}", rows.iter().map(|r| &r.detail).collect::<Vec<_>>());
+        assert!(rows.iter().all(|r| r.outcome == Outcome::Written));
+        assert!(same_file::is_same_file(rules.join(FILE), &source).unwrap());
+        assert!(legacy.symlink_metadata().is_err());
+
+        fs::write(&legacy, "someone else's").unwrap();
+        let rows = import(spec, &source, &rules.join(FILE), &[], None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), "someone else's");
     }
 }

@@ -258,7 +258,7 @@ pub fn manual_steps() -> Vec<String> {
     vec![
         "Log in to Claude Code / Codex on this machine (QuantPilot threads keep their history).".into(),
         "QuantMCP → Connect for each AI client (other apps' config files are not QuantSuite's to copy).".into(),
-        "AgentOS import (re-creates ~/.claude/rules/AGENT.md).".into(),
+        "AgentOS import (re-creates ~/.claude/rules/AGENTS.md).".into(),
         "QuantCanvas browser: log in to sites again.".into(),
         "Exchange API keys with an IP whitelist: add this machine's public IP.".into(),
         "Trading is off here: bots are stopped and Manual execution is disarmed. Arm it on this machine when ready.".into(),

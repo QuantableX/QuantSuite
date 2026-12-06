@@ -135,7 +135,7 @@ impl Instructions {
         match self {
             Self::Manual(note) => Some(note),
             Self::Kilo => Some("Kilo Code and Kilo CLI share global instructions. Selecting either enables AgentOS for both."),
-            Self::Pi => Some("Pi loads instructions directly. MCP access requires a separate Pi extension."),
+            Self::Pi => Some("Pi reads AGENTS.md at every start: the import links it to General AgentOS, so edits apply without another import. Pi connects to QuantMCP through its own mcp.json."),
             Self::Omp => Some("Imports into the active OMP profile. Its native instructions take priority over other agents’ global context files."),
             Self::Claude => Some("Linked into Claude Code's rules folder, which every Claude Code session loads — General AgentOS itself, no CLAUDE.md and no workspace needed."),
             Self::Cursor => Some("Installed as a small local Cursor plugin whose rule Cursor applies to every chat, with no User Rules setting. It is a copy: re-import after changing General AgentOS, then reload Cursor's windows."),
@@ -261,6 +261,21 @@ fn import_client(spec: &ClientSpec, source: &Path, text: &str) -> Vec<ConnectRes
             Err(detail) => result(spec, 0, Outcome::Failed, detail),
         }];
     }
+    if matches!(spec.instructions, Instructions::Pi | Instructions::Omp) {
+        let paths = match spec.instructions.paths() {
+            Ok(paths) => paths,
+            Err(e) => return vec![result(spec, 0, Outcome::Failed, e)],
+        };
+        let body = format!("{}\n{text}", preface(source));
+        return paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| match live_link(path, source, &body) {
+                Ok(detail) => result(spec, i, Outcome::Written, detail),
+                Err(detail) => result(spec, i, Outcome::Failed, detail),
+            })
+            .collect();
+    }
     if matches!(spec.instructions, Instructions::Claude) {
         return match claude::target() {
             Some(target) => claude::import(spec, source, &target, &claude::registered_workspaces(), claude::claude_md().as_deref()),
@@ -272,6 +287,60 @@ fn import_client(spec: &ClientSpec, source: &Path, text: &str) -> Vec<ConnectRes
         Err(e) => return vec![result(spec, 0, Outcome::Failed, e)],
     };
     import_paths(spec, source, text, &paths)
+}
+
+/// Pi and OMP read their AGENTS.md at every start. Instead of a copy that goes
+/// stale they get General AgentOS itself, linked like Claude Code's rules
+/// file, so AgentOS edits need no re-import. Only a file that holds nothing
+/// but an earlier import's managed block is replaced (a backup stays); a file
+/// with the operator's own text keeps the managed copy.
+fn live_link(path: &Path, source: &Path, body: &str) -> Result<String, String> {
+    if !path.is_absolute() {
+        return Err(format!("Instruction path must be absolute: {}", path.display()));
+    }
+    if path.symlink_metadata().is_ok() {
+        if same_file::is_same_file(path, source).unwrap_or(false) {
+            return Ok(format!("Up to date: {} is {}", path.display(), source.display()));
+        }
+        if !only_managed_block(&read_optional(path)?) {
+            return install(path, source, body, None)
+                .map(|detail| format!("{detail} (a managed copy: the file holds your own rules too)"));
+        }
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+    }
+    // Link under a side name first, then move it over the old copy: a failed
+    // link leaves the old file untouched.
+    let staged = path.with_file_name(format!(
+        "{}.qs-link",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("AGENTS.md")
+    ));
+    let _ = fs::remove_file(&staged);
+    let kind = claude::link(&staged, source)?;
+    if path.exists() {
+        if let Err(e) = fs::copy(path, qs_core::paths::backup_path(path)) {
+            let _ = fs::remove_file(&staged);
+            return Err(format!("Cannot back up {}: {e}", path.display()));
+        }
+    }
+    fs::rename(&staged, path).map_err(|e| {
+        let _ = fs::remove_file(&staged);
+        format!("Cannot replace {}: {e}", path.display())
+    })?;
+    Ok(format!("Linked: {} is {} ({kind})", path.display(), source.display()))
+}
+
+/// Empty, or only one intact AgentOS block with nothing around it.
+fn only_managed_block(text: &str) -> bool {
+    let (Some(start), Some(end)) = (text.find(START), text.find(END)) else {
+        return text.trim().is_empty();
+    };
+    start < end
+        && text.matches(START).count() == 1
+        && text.matches(END).count() == 1
+        && text[..start].trim().is_empty()
+        && text[end + END.len()..].trim().is_empty()
 }
 
 fn preface(source: &Path) -> String {
@@ -347,9 +416,7 @@ pub fn import_agent_instructions(
 ) -> Result<Vec<ConnectResult>, String> {
     let (selected, custom_selected) = custom::resolve_selection(ids, custom)?;
     let _lock = IMPORT_LOCK.lock().map_err(|e| e.to_string())?;
-    let source = dirs::home_dir()
-        .ok_or("Could not resolve the user home")?
-        .join(".quantmcp/AGENT.md");
+    let source = crate::agent_files::global_read_path();
     let text = fs::read_to_string(&source).map_err(|e| {
         format!(
             "Cannot import {}: {e}. Save General AgentOS first.",
@@ -445,7 +512,7 @@ mod tests {
     #[test]
     fn import_is_idempotent_backs_up_and_updates_actual_source_text() {
         let temp = Scratch::new();
-        let source = temp.0.join("AGENT.md");
+        let source = temp.0.join("AGENTS.md");
         let target = temp.0.join("profile/AGENTS.md");
         fs::write(&source, "user rules").unwrap();
         fs::create_dir_all(target.parent().unwrap()).unwrap();
@@ -465,10 +532,59 @@ mod tests {
         assert_eq!(fs::read_to_string(source).unwrap(), "user rules");
     }
 
+    /// Pi gets General AgentOS itself: an old managed copy is replaced by a
+    /// link (with a backup), edits show through it, a file with the
+    /// operator's own rules keeps a managed copy instead.
+    #[test]
+    fn pi_reads_the_live_source_through_a_link() {
+        let temp = Scratch::new();
+        let source = temp.0.join("home/.quantmcp/AGENTS.md");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, "v1").unwrap();
+        let body = "preface\nv1";
+
+        // Nothing there yet.
+        let fresh = temp.0.join("fresh/AGENTS.md");
+        assert!(live_link(&fresh, &source, body).unwrap().starts_with("Linked"));
+        assert!(same_file::is_same_file(&fresh, &source).unwrap());
+        assert!(live_link(&fresh, &source, body).unwrap().starts_with("Up to date"));
+
+        // An earlier import's copy: replaced, backed up.
+        let old = temp.0.join("old/AGENTS.md");
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::write(&old, format!("{START}\nstale copy\n{END}\n")).unwrap();
+        live_link(&old, &source, body).unwrap();
+        assert!(same_file::is_same_file(&old, &source).unwrap());
+        assert!(fs::read_to_string(qs_core::paths::backup_path(&old)).unwrap().contains("stale copy"));
+        assert!(!old.with_file_name("AGENTS.md.qs-link").exists());
+        fs::write(&source, "v2").unwrap();
+        assert_eq!(fs::read_to_string(&old).unwrap(), "v2", "edits show through the link");
+
+        // The operator's own rules: a managed copy, never a link.
+        let own = temp.0.join("own/AGENTS.md");
+        fs::create_dir_all(own.parent().unwrap()).unwrap();
+        fs::write(&own, "my pi rules\n").unwrap();
+        assert!(live_link(&own, &source, body).unwrap().contains("managed copy"));
+        assert!(!same_file::is_same_file(&own, &source).unwrap());
+        let text = fs::read_to_string(&own).unwrap();
+        assert!(text.contains("my pi rules") && text.contains(START));
+        assert_eq!(fs::read_to_string(&source).unwrap(), "v2", "the source is never written");
+    }
+
+    #[test]
+    fn only_a_lone_managed_block_counts_as_ours() {
+        assert!(only_managed_block(""));
+        assert!(only_managed_block(&format!("\n{START}\nx\n{END}\n")));
+        assert!(!only_managed_block("mine"));
+        assert!(!only_managed_block(&format!("mine\n{START}\nx\n{END}")));
+        assert!(!only_managed_block(&format!("{START}\nx\n{END}\n{START}\ny\n{END}")));
+        assert!(!only_managed_block(&format!("{END}\nx\n{START}")));
+    }
+
     #[test]
     fn errors_never_overwrite_existing_instructions() {
         let temp = Scratch::new();
-        let source = temp.0.join("AGENT.md");
+        let source = temp.0.join("AGENTS.md");
         let target = temp.0.join("AGENTS.md");
         fs::write(&source, "source").unwrap();
         fs::write(&target, START).unwrap();
@@ -543,7 +659,7 @@ mod tests {
     fn imports_the_full_brief_and_reports_each_profile_independently() {
         let temp = Scratch::new();
         let source = temp.0.join("source.md");
-        let brief = include_str!("../../templates/AGENT.global.md");
+        let brief = include_str!("../../templates/AGENTS.global.md");
         fs::write(&source, brief).unwrap();
         let bad = temp.0.join("bad/AGENTS.md");
         let good = temp.0.join("good/AGENTS.md");

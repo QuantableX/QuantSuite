@@ -118,8 +118,8 @@ const semanticNote = computed(() => {
 });
 
 // ── AgentOS (merged from the old /mcp/agent page) ──
-// Per-entry toggle between the board view and the AGENT.md editor — the
-// "General" entry carries the suite-wide board plus the global AGENT.md.
+// Per-entry toggle between the board view and the AGENTS.md editor — the
+// "General" entry carries the suite-wide board plus the global AGENTS.md.
 const showAgentOS = ref(false);
 
 // The board the page is showing: a workspace's or the General board.
@@ -618,7 +618,7 @@ onBeforeUnmount(() => {
     <!-- Project Content -->
     <div class="project-content">
       <p v-if="cardsError" role="alert">Board could not load: {{ cardsError }} <button class="btn-secondary btn-sm" @click="refresh">Retry</button></p>
-      <!-- General: the suite-wide board plus the global AGENT.md -->
+      <!-- General: the suite-wide board plus the global AGENTS.md -->
       <template v-if="isGeneralSelected">
         <div class="project-header">
           <div class="project-header-info">
@@ -631,7 +631,7 @@ onBeforeUnmount(() => {
             <button
               class="btn-secondary btn-sm"
               :class="{ 'btn-toggled': showAgentOS }"
-              title="Edit the global AGENT.md — applies to all workspaces"
+              title="Edit the global AGENTS.md — applies to all workspaces"
               @click="showAgentOS = !showAgentOS"
             >
               AgentOS
@@ -690,7 +690,7 @@ onBeforeUnmount(() => {
             <button
               class="btn-secondary btn-sm"
               :class="{ 'btn-toggled': showAgentOS }"
-              title="Edit this workspace's AGENT.md"
+              title="Edit this workspace's AGENTS.md"
               @click="showAgentOS = !showAgentOS"
             >
               AgentOS
@@ -712,7 +712,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- AgentOS: this workspace's AGENT.md -->
+        <!-- AgentOS: this workspace's AGENTS.md -->
         <section v-if="showAgentOS" class="agent-section">
           <McpAgentEditor v-if="selectedWorkspace.path" :workspace-path="selectedWorkspace.path" />
           <p v-else class="indexing-desc">

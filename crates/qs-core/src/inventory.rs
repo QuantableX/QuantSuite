@@ -115,7 +115,7 @@ pub const RULES: &[Rule] = &[
 pub const EXTERNAL: &[(&str, Class, &str)] = &[
     ("~/.quantmcp/", MUST, "global AgentOS and the QuantMCP registry"),
     ("~/.quantmcp/indexes/", OFF, "code indexes, rebuildable"),
-    ("~/.claude/rules/AGENT.md", NEVER, "re-created by the AgentOS import"),
+    ("~/.claude/rules/AGENTS.md", NEVER, "re-created by the AgentOS import"),
     ("the private indicator library (paths::indicators_dir)", OFF, "opt-in copy or a clone; its path is remapped"),
     ("project folders (workspaces)", OFF, "git; opt-in per workspace with its size"),
     ("~/.quantsuite-dev/", NEVER, "dev builds' data"),

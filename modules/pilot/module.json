@@ -494,7 +494,7 @@
                 },
                 "card": {
                   "type": "string",
-                  "description": "A kanban card id: the worker claims and completes it per AGENT.md (no extra worktree)."
+                  "description": "A kanban card id: the worker claims and completes it per AGENTS.md (no extra worktree)."
                 },
                 "worktree": {
                   "type": "boolean",

@@ -1,3 +1,4 @@
+mod agent_files;
 mod agent_place;
 mod clients;
 mod commands;
@@ -291,7 +292,7 @@ pub fn init() -> TauriPlugin<Wry> {
             // Codebase indexing
             commands::workspace::index_project_codebase,
             commands::workspace::get_codebase_index_stats,
-            // AGENT.md management
+            // AGENTS.md management
             commands::agentos::get_agent_md_paths,
             commands::agentos::read_agent_md,
             commands::agentos::write_agent_md,
