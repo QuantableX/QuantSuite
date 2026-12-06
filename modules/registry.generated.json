@@ -1038,8 +1038,9 @@
       "module": "algo",
       "name": "run_backtest",
       "command": "plugin:algo|run_backtest",
-      "description": "Backtest a strategy. Compute only - places no orders.",
-      "sideEffects": "compute"
+      "description": "Backtest a strategy. Compute only - places no orders. Fetching candles can take minutes: the call waits up to 30 minutes.",
+      "sideEffects": "compute",
+      "timeoutSecs": 1800
     },
     {
       "tool": "quantsuite.algo.list_bots",
@@ -1661,16 +1662,18 @@
       "module": "algo",
       "name": "run_manual_backtest",
       "command": "plugin:systems|run_backtest",
-      "description": "Run a rotation backtest for a system over its configured range.",
-      "sideEffects": "compute"
+      "description": "Run a rotation backtest for a saved system (systemId from list_systems). Without config it runs the system's saved run config, i.e. its configured range; pass config only to try a changed one. Takes minutes on long ranges: the call waits up to 30 minutes for the result. Places no orders.",
+      "sideEffects": "compute",
+      "timeoutSecs": 1800
     },
     {
       "tool": "quantsuite.algo.live_eval",
       "module": "algo",
       "name": "live_eval",
       "command": "plugin:systems|live_eval",
-      "description": "Score today's universe for a system without trading.",
-      "sideEffects": "compute"
+      "description": "Score today's universe for a system without trading (systemId from list_systems). Without config it uses the system's saved run config. Can take minutes: the call waits up to 30 minutes.",
+      "sideEffects": "compute",
+      "timeoutSecs": 1800
     },
     {
       "tool": "quantsuite.algo.list_funds",
@@ -1685,7 +1688,7 @@
       "module": "algo",
       "name": "run_fund",
       "command": "plugin:systems|run_fund",
-      "description": "Backtest a Manual fund over its members' own equity: every split method against Equal, rebalances, correlation and robustness. Places no orders. Set live to run through today from the fund's live start.",
+      "description": "Backtest a Manual fund over its members' own equity: every split method against Equal, rebalances, correlation and robustness. Places no orders. Set live to run through today from the fund's live start. Can take long: the call waits up to 60 minutes.",
       "sideEffects": "compute",
       "inputSchema": {
         "type": "object",
@@ -1703,7 +1706,8 @@
           "fundId"
         ],
         "additionalProperties": false
-      }
+      },
+      "timeoutSecs": 3600
     },
     {
       "tool": "quantsuite.pilot.set_title",

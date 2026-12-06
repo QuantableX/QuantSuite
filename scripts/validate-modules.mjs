@@ -154,6 +154,13 @@ for (const dir of dirs) {
       else if (c.inputSchema.type !== 'object')
         fail(dir, `capability "${c.name}" inputSchema must have "type": "object" (tool arguments are named)`)
     }
+    // Optional: how long an agent's call may run, in seconds. Without it the
+    // broker's 60 s leash applies (crates/qs-core/src/agent.rs). Long engine
+    // jobs (backtests, live evaluations) declare their engine timeout here,
+    // so the agent receives the result instead of a timeout.
+    if (c.timeoutSecs !== undefined &&
+        (!Number.isInteger(c.timeoutSecs) || c.timeoutSecs < 1 || c.timeoutSecs > 3600))
+      fail(dir, `capability "${c.name}" timeoutSecs must be a whole number of seconds from 1 to 3600`)
   }
 
   modules.push(m)
@@ -257,6 +264,7 @@ const registry = {
         description: c.description ?? '',
         sideEffects: c.sideEffects ?? 'write',
         ...(c.inputSchema !== undefined ? { inputSchema: c.inputSchema } : {}),
+        ...(c.timeoutSecs !== undefined ? { timeoutSecs: c.timeoutSecs } : {}),
       }))
     ),
 }

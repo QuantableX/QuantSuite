@@ -1045,6 +1045,12 @@ module.json capability          ->  MCP tool
 auto-approved regardless of approval mode, and `algo.validate_bot_deploy` stays
 in the path.
 
+An agent's call waits 60 s for an allowed tool (300 s for one in the approval
+queue). A capability that runs longer — an engine backtest or live
+evaluation — declares `timeoutSecs` (1–3600) in its manifest entry: an allowed
+call then waits that long, a prompted one 300 s plus that long. Without it the
+command keeps running after the leash, and its result is lost to the agent.
+
 QuantMCP's existing approval machinery (`get_approval_mode`, `set_approval_mode`)
 becomes suite-wide policy. Every invocation emits `mcp.tool.invoked`, so
 QuantControl's mission-control view shows agent activity across all modules in

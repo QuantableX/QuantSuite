@@ -52,8 +52,9 @@
     {
       "name": "run_backtest",
       "command": "plugin:algo|run_backtest",
-      "description": "Backtest a strategy. Compute only - places no orders.",
-      "sideEffects": "compute"
+      "description": "Backtest a strategy. Compute only - places no orders. Fetching candles can take minutes: the call waits up to 30 minutes.",
+      "sideEffects": "compute",
+      "timeoutSecs": 1800
     },
     {
       "name": "list_bots",
