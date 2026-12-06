@@ -29,7 +29,7 @@ fn manifest_path(dir: &Path) -> PathBuf {
 fn manifest() -> String {
     let manifest = serde_json::json!({
         "name": NAME,
-        "description": "General AgentOS from QuantSuite (~/.quantmcp/AGENT.md), applied to every Cursor chat. Managed by QuantMCP.",
+        "description": "General AgentOS from QuantSuite (~/.quantmcp/AGENTS.md), applied to every Cursor chat. Managed by QuantMCP.",
         "version": "1.0.0",
         "rules": "./rules/",
     });

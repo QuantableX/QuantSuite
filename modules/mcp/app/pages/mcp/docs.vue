@@ -251,7 +251,7 @@ print(json.dumps({
             QuantMCP works on the suite's workspaces — the one folder registry every module
             shares. A workspace is a registered project folder; open one anywhere in QuantSuite
             (or add one on the Workspaces page) and it carries a Kanban board, a code index,
-            per-workspace memory and AGENT.md instructions, all keyed by the same registry entry.
+            per-workspace memory and AGENTS.md instructions, all keyed by the same registry entry.
           </p>
           <div class="docs-card">
             <h3 class="docs-card-title">The Registry</h3>
@@ -268,9 +268,9 @@ print(json.dumps({
               folder go to General without a question.
             </p>
             <p class="docs-text" style="margin-top:10px">
-              The <strong>General</strong> entry's AgentOS holds the global <code>AGENT.md</code> — the
+              The <strong>General</strong> entry's AgentOS holds the global <code>AGENTS.md</code> — the
               brief every agent receives when it connects and again from <code>get_instructions</code>:
-              how QuantMCP and its tools are used. A workspace's own <code>AGENT.md</code> is appended
+              how QuantMCP and its tools are used. A workspace's own <code>AGENTS.md</code> is appended
               to it with project rules.
             </p>
           </div>

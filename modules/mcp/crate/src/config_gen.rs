@@ -25,7 +25,7 @@ pub fn codebase_index_tools() -> Vec<CodebaseIndexToolInfo> {
         CodebaseIndexToolInfo {
             name: "get_instructions".into(),
             description:
-                "Call this first every session, with cwd set to your working folder: that folder decides your workspace, and tools without `workspace` go there. Returns where this session works, runtime context, workspaces and AGENT.md instructions. If the reply tells you to ask the user about the folder, do that, then call answer_workspace_question. If the complete global brief was already loaded through native startup instructions, set include_global=false to avoid a duplicate; workspace rules are always returned.".into(),
+                "Call this first every session, with cwd set to your working folder: that folder decides your workspace, and tools without `workspace` go there. Returns where this session works, runtime context, workspaces and AGENTS.md instructions. If the reply tells you to ask the user about the folder, do that, then call answer_workspace_question. If the complete global brief was already loaded through native startup instructions, set include_global=false to avoid a duplicate; workspace rules are always returned.".into(),
             parameters: vec![
                 CodebaseIndexToolParam {
                     name: "cwd".into(),
@@ -37,7 +37,7 @@ pub fn codebase_index_tools() -> Vec<CodebaseIndexToolInfo> {
                 CodebaseIndexToolParam {
                     name: "include_global".into(),
                     param_type: "boolean".into(),
-                    description: "Default true. Set false only when the complete global AGENT.md is already in context. Workspace instructions and runtime guidance remain included.".into(),
+                    description: "Default true. Set false only when the complete global AGENTS.md is already in context. Workspace instructions and runtime guidance remain included.".into(),
                     required: false,
                     default_value: Some("true".into()),
                 },
@@ -187,7 +187,7 @@ pub fn codebase_index_tools() -> Vec<CodebaseIndexToolInfo> {
 /// These are the unified agentic interaction toolset. Persistent memory moved
 /// to QuantMemory — the `quantsuite.memory.*` capability tools — and the old
 /// flat-file MEMORY.md tools are gone with it; the CONCEPT.md tools followed
-/// on 2026-08-31 (AgentOS is AGENT.md only).
+/// on 2026-08-31 (AgentOS is AGENTS.md only).
 pub fn agentos_tools() -> Vec<CodebaseIndexToolInfo> {
     let mut tools = agent_instruction_tools();
     tools.push(report_progress_tool());
@@ -228,12 +228,12 @@ fn report_progress_tool() -> CodebaseIndexToolInfo {
     }
 }
 
-/// Agent instruction tools (AGENT.md)
+/// Agent instruction tools (AGENTS.md)
 fn agent_instruction_tools() -> Vec<CodebaseIndexToolInfo> {
     vec![
         CodebaseIndexToolInfo {
             name: "get_agent_instructions".into(),
-            description: "Read the merged AGENT.md instructions across all scopes (global + project). Returns the combined instructions that guide agent behavior. Use 'scope' to read a specific scope only.".into(),
+            description: "Read the merged AGENTS.md instructions across all scopes (global + project). Returns the combined instructions that guide agent behavior. Use 'scope' to read a specific scope only.".into(),
             parameters: vec![
                 CodebaseIndexToolParam {
                     name: "scope".into(),
@@ -260,7 +260,7 @@ fn agent_instruction_tools() -> Vec<CodebaseIndexToolInfo> {
         },
         CodebaseIndexToolInfo {
             name: "update_agent_instructions".into(),
-            description: "Update the AGENT.md instructions for a specific scope (global or project). The content will be written to the appropriate AGENT.md file.".into(),
+            description: "Update the AGENTS.md instructions for a specific scope (global or project). The content will be written to the appropriate AGENTS.md file.".into(),
             parameters: vec![
                 CodebaseIndexToolParam {
                     name: "scope".into(),
@@ -272,7 +272,7 @@ fn agent_instruction_tools() -> Vec<CodebaseIndexToolInfo> {
                 CodebaseIndexToolParam {
                     name: "content".into(),
                     param_type: "string".into(),
-                    description: "The new AGENT.md content to write.".into(),
+                    description: "The new AGENTS.md content to write.".into(),
                     required: true,
                     default_value: None,
                 },
@@ -294,7 +294,7 @@ fn agent_instruction_tools() -> Vec<CodebaseIndexToolInfo> {
         },
         CodebaseIndexToolInfo {
             name: "init_agent_md".into(),
-            description: "Initialize AGENT.md files for a scope with a default template. Creates the file if it doesn't exist.".into(),
+            description: "Initialize AGENTS.md files for a scope with a default template. Creates the file if it doesn't exist.".into(),
             parameters: vec![
                 CodebaseIndexToolParam {
                     name: "scope".into(),

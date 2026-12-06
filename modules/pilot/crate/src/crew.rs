@@ -74,7 +74,7 @@ pub struct TaskSpec {
     #[serde(default)]
     pub agents: Vec<String>,
     pub model: Option<String>,
-    /// A kanban card id: the worker follows AGENT.md's card workflow.
+    /// A kanban card id: the worker follows AGENTS.md's card workflow.
     pub card: Option<String>,
     /// Own git worktree; default the setting.
     pub worktree: Option<bool>,
@@ -259,7 +259,7 @@ fn all_settled(tasks: &[CrewTask]) -> bool {
 fn status_tail(tasks: &[CrewTask]) -> String {
     let mut s = format!("Crew: {}.", overview(tasks));
     if all_settled(tasks) {
-        s.push_str("\nEvery task has settled — report to the user per task: outcome, evidence, open blockers. Merge finished worktree branches as AGENT.md says (both sides' changes survive a conflict).");
+        s.push_str("\nEvery task has settled — report to the user per task: outcome, evidence, open blockers. Merge finished worktree branches as AGENTS.md says (both sides' changes survive a conflict).");
     } else {
         s.push_str("\nEnd your turn when nothing needs you now; QuantPilot wakes this thread again.");
     }
@@ -284,7 +284,7 @@ pub fn worker_prompt(b: &Brief) -> String {
     }
     s.push_str(&format!("Your task: {}\n\n{}\n\n", t.key, t.spec.trim()));
     if let Some(card) = &t.card_id {
-        s.push_str(&format!("This task is the kanban card {card}. Follow AGENT.md's card workflow for it: claim it, work in the worktree the claim names, commit, complete it — then crew_done.\n"));
+        s.push_str(&format!("This task is the kanban card {card}. Follow AGENTS.md's card workflow for it: claim it, work in the worktree the claim names, commit, complete it — then crew_done.\n"));
     } else if b.worktree {
         s.push_str("You work in your own git worktree on its own branch. Commit your work there before crew_done and name the branch in the result; the coordinator merges it.\n");
     } else {

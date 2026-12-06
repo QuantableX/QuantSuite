@@ -184,7 +184,7 @@ export function useCanvasActions() {
   /**
    * A thread's changes: its worktree against its base, or its checkout's
    * uncommitted changes. A card's thread works in the card's worktree once
-   * it claimed the card (AGENT.md): that one, against the project's branch.
+   * it claimed the card (AGENTS.md): that one, against the project's branch.
    */
   function threadDiff(chat: CanvasWindow): CanvasWindow | null {
     const t = pilotStore.sessions.find((s) => s.id === chat.chatConfig?.threadId)

@@ -153,7 +153,7 @@ const INBUILT = [
   // codebase index (8)
   'get_instructions', 'answer_workspace_question', 'index_codebase', 'search_code', 'lookup_symbol',
   'list_codebases', 'reindex_codebase', 'get_codebase_stats',
-  // agentos (3) — AGENT.md only since 2026-08-31; the concept tools are gone
+  // agentos (3) — AGENTS.md only since 2026-08-31; the concept tools are gone
   'get_agent_instructions', 'update_agent_instructions', 'init_agent_md',
   // worktrees (7)
   'create_worktree', 'list_worktrees', 'get_worktree_status', 'get_worktree_test_command',
@@ -184,7 +184,7 @@ async function main() {
   check('initialize returns serverInfo QuantMCP', init?.result?.serverInfo?.name === 'QuantMCP', JSON.stringify(init))
   check('initialize returns a session id', !!sessionId)
   // The connect-time brief (MCP `instructions`): a short pointer that sends
-  // the agent to get_instructions first. The full global AGENT.md comes from
+  // the agent to get_instructions first. The full global AGENTS.md comes from
   // that tool (or the client's own import), so it is never loaded twice.
   const brief = init?.result?.instructions ?? ''
   check('initialize points the agent at get_instructions',
@@ -418,11 +418,11 @@ async function main() {
   check('cancel cleans the moved card up', !cancG.isError, cancG.text)
 
   // ── agentos ──
-  section('agentos (workspace-resolved AGENT.md files)')
+  section('agentos (workspace-resolved AGENTS.md files)')
   const marker = `test-marker-${Date.now()}`
-  const up = await call('update_agent_instructions', { scope: 'project', workspace: WS_NAME, content: `# Test AGENT.md\n\n${marker}\n` })
+  const up = await call('update_agent_instructions', { scope: 'project', workspace: WS_NAME, content: `# Test AGENTS.md\n\n${marker}\n` })
   check('update_agent_instructions via workspace ident', !up.isError, up.text)
-  check('AGENT.md written into the workspace folder', fs.existsSync(path.join(WS_DIR, 'AGENT.md')))
+  check('AGENTS.md written into the workspace folder', fs.existsSync(path.join(WS_DIR, 'AGENTS.md')))
   const ga = await call('get_agent_instructions', { scope: 'project', workspace: WS_NAME })
   check('get_agent_instructions reads it back', ga.text.includes(marker), ga.text)
 
@@ -430,8 +430,8 @@ async function main() {
   check('global scope answers with the operator\'s brief', !gGlobal.isError && gGlobal.text.trim().length > 0, gGlobal.text)
   const gAll = await call('get_agent_instructions', { scope: 'all', workspace: WS_NAME })
   check('scope "all" labels global first, then the workspace file as an addition, and keeps both',
-    gAll.text.startsWith('─── Global AGENT.md') && gAll.text.includes(gGlobal.text.trim().slice(0, 40))
-      && gAll.text.includes(`─── Workspace AGENT.md: ${WS_NAME}`) && gAll.text.includes('never overrides the global one')
+    gAll.text.startsWith('─── Global AGENTS.md') && gAll.text.includes(gGlobal.text.trim().slice(0, 40))
+      && gAll.text.includes(`─── Workspace AGENTS.md: ${WS_NAME}`) && gAll.text.includes('never overrides the global one')
       && gAll.text.includes(marker) && gAll.text.indexOf('─── Global') < gAll.text.indexOf('─── Workspace'),
     gAll.text.slice(0, 300))
 
@@ -440,7 +440,7 @@ async function main() {
   const gi = await call('get_instructions', {})
   check('explains the workspace model', gi.text.includes('workspace is a registered project folder'), gi.text.slice(0, 200))
   check('lists the test workspace', gi.text.includes(WS_NAME))
-  check('merges the AGENT.md brief', gi.text.includes('Agent Instructions (from AGENT.md)') && gi.text.includes(gGlobal.text.trim().slice(0, 40)))
+  check('merges the AGENTS.md brief', gi.text.includes('Agent Instructions (from AGENTS.md)') && gi.text.includes(gGlobal.text.trim().slice(0, 40)))
   check('points agents at QuantMemory scopes', gi.text.includes('quantsuite.memory.search'))
 
   // ── the folder the agent works in decides ──

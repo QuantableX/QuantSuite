@@ -90,7 +90,7 @@ export interface IndexSettings {
 
 // Selection id for the "General" entry in the workspace list. It is not a
 // registry entry — no folder, no index — but since PLAN-KANBAN-UNIFY it
-// carries the suite-wide General kanban board (plus the global AGENT.md).
+// carries the suite-wide General kanban board (plus the global AGENTS.md).
 // Folder-bound features (index, approval mode, worktrees) must still skip it.
 export const GENERAL_WORKSPACE_ID = GENERAL_BOARD_ID
 

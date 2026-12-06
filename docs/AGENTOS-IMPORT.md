@@ -19,8 +19,17 @@ If there are unsaved changes, the button becomes **Save & import selected**;
 a failed save stops the import. **Settings → Connect** sets up MCP connections
 only. Instruction imports always require a selection in AgentOS.
 
-The source stays `~/.quantmcp/AGENT.md`. Native instruction files receive a
-managed `quantmcp:agentos` section. Existing text outside that section is
+The source stays `~/.quantmcp/AGENTS.md`, and a workspace's own rules are
+`<workspace>/AGENTS.md`: the file name Codex, Pi, OMP, Cursor, OpenCode and
+Claude Code (without a CLAUDE.md) read on their own. Until 2026-12-06 the name
+was `AGENT.md`, which no agent reads natively. The suite still reads a legacy
+`AGENT.md` where no `AGENTS.md` exists. It renames the global file on first
+access; the rename keeps the file itself, so hard links to it stay live, and
+where symbolic links are allowed `AGENT.md -> AGENTS.md` stays behind for old
+symbolic links. A workspace file is renamed only when AgentOS writes it. If a
+workspace has both, `AGENTS.md` applies and `get_instructions` names the
+leftover. Most native instruction files receive a managed `quantmcp:agentos`
+section. Existing text outside that section is
 preserved, changed files have a `.bak`, and repeat imports replace the same
 section. Invalid encodings, ambiguous markers and write errors are reported
 without replacing the affected file. Results are independent per destination.
@@ -50,10 +59,10 @@ uses its supported global profile paths; custom targets can name another profile
 
 | Agent | Destination |
 | --- | --- |
-| Pi | `~/.pi/agent/AGENTS.md`, respecting `PI_CODING_AGENT_DIR` (absolute or `~/` path). Imports into the first existing context file instead: `AGENTS.override.md`, `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md`, `CLAUDE.MD`. Even an empty override takes precedence. Pi loads instructions directly; MCP requires an extension. |
-| Oh My Pi (OMP) | `~/.omp/agent/AGENTS.md`. Respects `PI_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, and active `OMP_PROFILE` (fallback `PI_PROFILE`); named profiles use `<root>/profiles/<name>/agent` and take precedence over the agent-dir override. Other profiles can be added as custom targets. OMP's native MCP config is a separate `mcp.json` in the same agent directory, configured by Settings → Connect. |
+| Pi | `~/.pi/agent/AGENTS.md`, respecting `PI_CODING_AGENT_DIR` (absolute or `~/` path). Imports into the first existing context file instead: `AGENTS.override.md`, `AGENTS.md`, `AGENTS.MD`, `CLAUDE.md`, `CLAUDE.MD`. Even an empty override takes precedence. The file becomes a link to `~/.quantmcp/AGENTS.md` itself (symbolic, else hard), like Claude Code's, so AgentOS edits apply without re-import; an earlier managed copy is replaced with a `.bak`. A file that holds the operator's own text besides the managed section keeps a managed copy. Pi connects to QuantMCP through its own `mcp.json`. |
+| Oh My Pi (OMP) | `~/.omp/agent/AGENTS.md`, linked to the live source like Pi's. Respects `PI_CONFIG_DIR`, `PI_CODING_AGENT_DIR`, and active `OMP_PROFILE` (fallback `PI_PROFILE`); named profiles use `<root>/profiles/<name>/agent` and take precedence over the agent-dir override. Other profiles can be added as custom targets. OMP's native MCP config is a separate `mcp.json` in the same agent directory, configured by Settings → Connect. |
 | Codex | `AGENTS.md` in the default home, explicit `CODEX_HOME` / `ORCA_CODEX_HOME`, and existing Orca `codex-accounts/<account>/home` profiles. A nonempty `AGENTS.override.md` receives the section instead because it shadows `AGENTS.md`. |
-| Claude Code | `~/.claude/rules/AGENT.md` (or `CLAUDE_CONFIG_DIR/rules/AGENT.md`) as a link to `~/.quantmcp/AGENT.md` itself — a symbolic link, else a hard link — not a managed section. Claude Code loads its user rules folder in every session, so no workspace and no CLAUDE.md is needed, and AgentOS edits apply without re-import. A foreign file at that path is never replaced. Once the link exists, the import removes what earlier versions left: the `AGENTS.md` link above each registered workspace (only if it is General AgentOS itself) and the AgentOS section of `CLAUDE.md` (the file goes when nothing else is in it, with a backup). |
+| Claude Code | `~/.claude/rules/AGENTS.md` (or `CLAUDE_CONFIG_DIR/rules/AGENTS.md`) as a link to `~/.quantmcp/AGENTS.md` itself — a symbolic link, else a hard link — not a managed section. Claude Code loads its user rules folder in every session, so no workspace and no CLAUDE.md is needed, and AgentOS edits apply without re-import. A foreign file at that path is never replaced. Once the link exists, the import removes what earlier versions left: `rules/AGENT.md` (the link's name until 2026-12-06), the `AGENTS.md` link above each registered workspace (only if it is General AgentOS itself) and the AgentOS section of `CLAUDE.md` (the file goes when nothing else is in it, with a backup). |
 | Cursor | A local plugin, `~/.cursor/plugins/local/quantmcp-agentos/`: `.cursor-plugin/plugin.json` declares `rules: ./rules/`, and `rules/agentos.mdc` holds the full brief under `alwaysApply: true` frontmatter, which makes it a global rule in every Cursor chat — no User Rules setting. The rule needs that frontmatter, so it is a copy: re-import after changing General AgentOS, then reload Cursor's windows. A folder of that name that holds another plugin is never replaced. (A `sessionStart` hook cannot carry the brief: Cursor caps hook context at 10,000 characters.) |
 | Gemini CLI | `~/.gemini/GEMINI.md` (default context filename) |
 | OpenCode | `~/.config/opencode/AGENTS.md`, respecting `XDG_CONFIG_HOME`; also an explicit `OPENCODE_CONFIG_DIR` |
@@ -61,7 +70,7 @@ uses its supported global profile paths; custom targets can name another profile
 | Roo Code | `~/.roo/rules/quantmcp-agentos.md` |
 | Continue | `~/.continue/rules/quantmcp-agentos.md` |
 | Amp | `~/.config/amp/AGENTS.md` |
-| Kilo Code / Kilo CLI | Adds the absolute General AgentOS source path once to the shared global config's `instructions` array. Uses `~/.config/kilo`, respecting `XDG_CONFIG_HOME`. Existing config preference matches Kilo: `kilo.jsonc`, `kilo.json`, `opencode.jsonc`, `opencode.json`, `config.json`; otherwise creates `kilo.jsonc`. |
+| Kilo Code / Kilo CLI | Adds the absolute General AgentOS source path once to the shared global config's `instructions` array, replacing a reference to the old `.quantmcp/AGENT.md`. Uses `~/.config/kilo`, respecting `XDG_CONFIG_HOME`. Existing config preference matches Kilo: `kilo.jsonc`, `kilo.json`, `opencode.jsonc`, `opencode.json`, `config.json`; otherwise creates `kilo.jsonc`. |
 | Windsurf | A short startup directive in `~/.codeium/windsurf/memories/global_rules.md` that tells the agent to read the live General AgentOS source. The full brief exceeds Windsurf's 6,000-character global limit. |
 
 Kilo Code and Kilo CLI share their global configuration: selecting either

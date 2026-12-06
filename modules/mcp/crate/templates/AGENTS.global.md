@@ -3,7 +3,7 @@
 You are connected to QuantSuite through QuantMCP. This file is the operator's
 standing brief for EVERY AI agent (Claude Code, Codex, Cursor, Gemini CLI,
 OpenCode, ...) in EVERY workspace. QuantMCP points you to `get_instructions`
-at connection time; that tool returns your workspace's `AGENT.md` and
+at connection time; that tool returns your workspace's `AGENTS.md` and
 runtime context. Native instruction imports may already provide this global
 brief at startup; avoid loading a second copy as described below.
 
@@ -15,7 +15,7 @@ Your client may show the suite's tools with underscores
 
 1. `get_instructions` with `cwd` set to your working folder — where this
    session works, every workspace with its index status, and your workspace's
-   AGENT.md. If the reply says to ask the user about the folder, ask, then call
+   AGENTS.md. If the reply says to ask the user about the folder, ask, then call
    `answer_workspace_question`. If this complete global brief
    is already in your startup context and the tool exposes `include_global`,
    call `get_instructions(cwd=..., include_global=false)` to avoid loading it twice.
@@ -37,7 +37,7 @@ operator share this suite; its state lives in the tools, not in your context.
 ## 2. The workspace model
 
 - A **workspace** is one registered project folder. Its code index, kanban
-  board, memory vault and AGENT.md all key off the same registry entry.
+  board, memory vault and AGENTS.md all key off the same registry entry.
 - **The folder you work in decides your workspace**, never what is selected in
   the app. A registered folder, a subfolder or a card worktree is that workspace.
   Any other folder is General; `get_instructions` tells you when to ask the user
@@ -313,7 +313,7 @@ description is what the code index cannot give you.
   regenerates the structural part and never deletes a document.
 
 Where things go: **work items → kanban**, **durable knowledge → memory**,
-**rules for agents → AGENT.md**, **the user's own notes → QuantNotes** (only
+**rules for agents → AGENTS.md**, **the user's own notes → QuantNotes** (only
 when asked).
 
 ## 7. The rest of the suite — `quantsuite.<module>.<name>`
@@ -351,9 +351,9 @@ rare case the user wants a command run inside the suite.
 
 - `get_agent_instructions` (scope `global`, `project` or `all`) reads what
   `get_instructions` returns unless the already-loaded global brief was
-  omitted with `include_global=false`. Global = `~/.quantmcp/AGENT.md` (this
+  omitted with `include_global=false`. Global = `~/.quantmcp/AGENTS.md` (this
   file; the operator edits it under General → AgentOS in QuantMCP). Project =
-  `<workspace>/AGENT.md`, edited under the workspace's AgentOS.
+  `<workspace>/AGENTS.md`, edited under the workspace's AgentOS.
 - `update_agent_instructions` rewrites one scope; `init_agent_md` creates the
   default template for a scope that has none. Change instructions only when
   the user asks. Project rules go into the project file, never into this one.
