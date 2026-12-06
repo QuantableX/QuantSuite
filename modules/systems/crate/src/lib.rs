@@ -904,15 +904,30 @@ fn delete_system(system_id: String, store: State<'_, Store>) -> Result<(), Strin
 
 #[tauri::command(async)]
 fn get_system_config(system_id: String, store: State<'_, Store>) -> Result<Value, String> {
+    saved_config(&store, &system_id)
+}
+
+/// The system's saved run config (its default when none was saved).
+fn saved_config(store: &Store, system_id: &str) -> Result<Value, String> {
     let data = store
         .data
         .lock()
         .map_err(|e| format!("Lock configs: {e}"))?;
-    data.require_system(&system_id)?;
+    data.require_system(system_id)?;
     Ok(data.system_configs
-        .get(&system_id)
+        .get(system_id)
         .cloned()
-        .unwrap_or_else(|| default_run_config(&system_id)))
+        .unwrap_or_else(|| default_run_config(system_id)))
+}
+
+/// The config a backtest or live evaluation runs with: the caller's, or the
+/// system's saved one when none is given (an agent asking for "the system's
+/// backtest" over QuantMCP). The UI always passes its own.
+fn config_or_saved(store: &Store, system_id: &str, config: Option<Value>) -> Result<Value, String> {
+    match config {
+        Some(config) if !config.is_null() => Ok(config),
+        _ => saved_config(store, system_id),
+    }
 }
 
 #[tauri::command]
@@ -958,11 +973,12 @@ const QUICK_TIMEOUT: Duration = Duration::from_secs(120);
 #[tauri::command]
 async fn live_eval(
     system_id: String,
-    config: Value,
+    config: Option<Value>,
     engine: State<'_, EngineManager>,
+    store: State<'_, Store>,
 ) -> Result<Value, String> {
     let mgr = engine.inner().clone();
-    let config = with_restriction(&system_id, config);
+    let config = with_restriction(&system_id, config_or_saved(&store, &system_id, config)?);
     tauri::async_runtime::spawn_blocking(move || {
         mgr.request("live", json!({ "config": config }), LIVE_TIMEOUT)
     })
@@ -981,12 +997,13 @@ async fn pair_markets(exchange: String, engine: State<'_, EngineManager>) -> Res
 #[tauri::command]
 async fn run_backtest(
     system_id: String,
-    config: Value,
+    config: Option<Value>,
     engine: State<'_, EngineManager>,
+    store: State<'_, Store>,
     app: AppHandle,
 ) -> Result<Value, String> {
     let mgr = engine.inner().clone();
-    let config = with_restriction(&system_id, config);
+    let config = with_restriction(&system_id, config_or_saved(&store, &system_id, config)?);
     let result = tauri::async_runtime::spawn_blocking(move || {
         mgr.request("backtest", json!({ "config": config }), BACKTEST_TIMEOUT)
     })

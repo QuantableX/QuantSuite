@@ -32,6 +32,23 @@ use tokio::time::{timeout, Duration};
 /// invoke round-trip.
 const PROMPT_TIMEOUT: Duration = Duration::from_secs(300);
 const ALLOW_TIMEOUT: Duration = Duration::from_secs(60);
+/// The longest a capability's own `timeoutSecs` may stretch the leash.
+const MAX_CAPABILITY_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// How long the agent waits for a call. A capability that declares how long
+/// it runs (`timeoutSecs`, an engine backtest for instance) gets that long once
+/// dispatched; a prompted one keeps the approval wait on top. Without the
+/// declaration the default leash applies — before 2026-12-06 a 2.5-minute
+/// backtest came back as "timed out after 60s" and its result was lost.
+fn leash_for(prompted: bool, capability_secs: Option<u64>) -> Duration {
+    let run = capability_secs.map(|s| Duration::from_secs(s).clamp(Duration::from_secs(1), MAX_CAPABILITY_TIMEOUT));
+    match (prompted, run) {
+        (true, Some(run)) => PROMPT_TIMEOUT + run,
+        (true, None) => PROMPT_TIMEOUT,
+        (false, Some(run)) => run.max(ALLOW_TIMEOUT),
+        (false, None) => ALLOW_TIMEOUT,
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -217,7 +234,7 @@ async fn run<R: tauri::Runtime>(
         serde_json::to_value(&call).unwrap_or_default(),
     );
 
-    let leash = if decision_str == "prompt" { PROMPT_TIMEOUT } else { ALLOW_TIMEOUT };
+    let leash = leash_for(decision_str == "prompt", cap.timeout_secs);
     let outcome = match timeout(leash, rx).await {
         Ok(Ok(result)) => result,
         Ok(Err(_)) => Err("the suite dropped the call".into()),
@@ -280,6 +297,19 @@ mod tests {
             requested_at: 1,
             claimed: false,
         }
+    }
+
+    #[test]
+    fn the_leash_follows_a_capabilitys_declared_timeout() {
+        let secs = Duration::from_secs;
+        assert_eq!(leash_for(false, None), ALLOW_TIMEOUT);
+        assert_eq!(leash_for(true, None), PROMPT_TIMEOUT);
+        assert_eq!(leash_for(false, Some(1800)), secs(1800));
+        assert_eq!(leash_for(true, Some(1800)), PROMPT_TIMEOUT + secs(1800));
+        // Never shorter than the default, never past the cap.
+        assert_eq!(leash_for(false, Some(5)), ALLOW_TIMEOUT);
+        assert_eq!(leash_for(false, Some(99_999)), MAX_CAPABILITY_TIMEOUT);
+        assert_eq!(leash_for(true, Some(0)), PROMPT_TIMEOUT + secs(1));
     }
 
     #[test]

@@ -45,14 +45,16 @@
     {
       "name": "run_manual_backtest",
       "command": "plugin:systems|run_backtest",
-      "description": "Run a rotation backtest for a system over its configured range.",
-      "sideEffects": "compute"
+      "description": "Run a rotation backtest for a saved system (systemId from list_systems). Without config it runs the system's saved run config, i.e. its configured range; pass config only to try a changed one. Takes minutes on long ranges: the call waits up to 30 minutes for the result. Places no orders.",
+      "sideEffects": "compute",
+      "timeoutSecs": 1800
     },
     {
       "name": "live_eval",
       "command": "plugin:systems|live_eval",
-      "description": "Score today's universe for a system without trading.",
-      "sideEffects": "compute"
+      "description": "Score today's universe for a system without trading (systemId from list_systems). Without config it uses the system's saved run config. Can take minutes: the call waits up to 30 minutes.",
+      "sideEffects": "compute",
+      "timeoutSecs": 1800
     },
     {
       "name": "list_funds",
@@ -63,8 +65,9 @@
     {
       "name": "run_fund",
       "command": "plugin:systems|run_fund",
-      "description": "Backtest a Manual fund over its members' own equity: every split method against Equal, rebalances, correlation and robustness. Places no orders. Set live to run through today from the fund's live start.",
+      "description": "Backtest a Manual fund over its members' own equity: every split method against Equal, rebalances, correlation and robustness. Places no orders. Set live to run through today from the fund's live start. Can take long: the call waits up to 60 minutes.",
       "sideEffects": "compute",
+      "timeoutSecs": 3600,
       "inputSchema": {
         "type": "object",
         "properties": {

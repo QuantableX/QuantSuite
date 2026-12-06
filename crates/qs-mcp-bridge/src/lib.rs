@@ -77,6 +77,11 @@ pub struct Capability {
     /// schema and the description carries the whole contract.
     #[serde(rename = "inputSchema", default)]
     pub input_schema: Option<serde_json::Value>,
+    /// How long an agent's call may run, in seconds (manifest `timeoutSecs`,
+    /// 1..=3600). `None` keeps the broker's default leash; long engine jobs
+    /// set it so the agent gets the result instead of a timeout.
+    #[serde(rename = "timeoutSecs", default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -330,6 +335,26 @@ mod tests {
                     c.tool,
                     mode
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn long_engine_jobs_declare_their_timeout() {
+        // The broker waits this long for the result; without it a backtest
+        // longer than a minute came back as a timeout and its result was lost.
+        for (tool, secs) in [
+            ("quantsuite.algo.run_manual_backtest", 1800),
+            ("quantsuite.algo.live_eval", 1800),
+            ("quantsuite.algo.run_backtest", 1800),
+            ("quantsuite.algo.run_fund", 3600),
+        ] {
+            assert_eq!(find(tool).expect(tool).timeout_secs, Some(secs), "{tool}");
+        }
+        assert_eq!(find("quantsuite.algo.list_systems").unwrap().timeout_secs, None);
+        for c in capabilities() {
+            if let Some(secs) = c.timeout_secs {
+                assert!((1..=3600).contains(&secs), "{} timeoutSecs {secs}", c.tool);
             }
         }
     }
