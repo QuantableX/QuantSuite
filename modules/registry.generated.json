@@ -572,7 +572,55 @@
       "name": "create_item",
       "command": "plugin:finance|create_item",
       "description": "Add a recurring line to the plan. Plans money; it never moves any.",
-      "sideEffects": "write"
+      "sideEffects": "write",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "item": {
+            "type": "object",
+            "description": "The plan line.",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "income",
+                  "saving",
+                  "expense"
+                ]
+              },
+              "name": {
+                "type": "string",
+                "description": "What the line is, e.g. Rent."
+              },
+              "amountCents": {
+                "type": "integer",
+                "description": "Cents per occurrence, not per month: 120000 is 1,200.00."
+              },
+              "everyMonths": {
+                "type": "integer",
+                "description": "How often it recurs: 1 = monthly (default), 3 = quarterly, 12 = yearly."
+              },
+              "notes": {
+                "type": "string"
+              },
+              "targetCents": {
+                "type": "integer",
+                "description": "Saving lines only: the goal in cents."
+              }
+            },
+            "required": [
+              "kind",
+              "name",
+              "amountCents"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "item"
+        ],
+        "additionalProperties": false
+      }
     },
     {
       "tool": "quantsuite.script.list",
@@ -1031,7 +1079,82 @@
       "name": "get_trade_stats",
       "command": "plugin:algo|get_trade_stats",
       "description": "Aggregate trade statistics for the journal.",
-      "sideEffects": "read"
+      "sideEffects": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "filters": {
+            "type": "object",
+            "description": "Which trades to count; {} for all of them.",
+            "properties": {
+              "bot_id": {
+                "type": "string",
+                "description": "From list_bots."
+              },
+              "trading_mode": {
+                "type": "string",
+                "enum": [
+                  "paper",
+                  "live"
+                ],
+                "description": "Bot trades of this mode: live = real orders, paper = simulated. Backtest trades never match."
+              },
+              "strategy_id": {
+                "type": "string",
+                "description": "From list_strategies."
+              },
+              "exchange": {
+                "type": "string",
+                "description": "e.g. binance or bybit."
+              },
+              "pair": {
+                "type": "string",
+                "description": "e.g. BTC/USDT."
+              },
+              "side": {
+                "type": "string",
+                "enum": [
+                  "long",
+                  "short"
+                ]
+              },
+              "from_date": {
+                "type": "string",
+                "description": "Entry time from, YYYY-MM-DD."
+              },
+              "to_date": {
+                "type": "string",
+                "description": "Entry time up to, YYYY-MM-DD."
+              },
+              "exited_from": {
+                "type": "string",
+                "description": "Exit time from, YYYY-MM-DD (open trades drop out)."
+              },
+              "exited_to": {
+                "type": "string",
+                "description": "Exit time up to, YYYY-MM-DD."
+              },
+              "min_pnl": {
+                "type": "number",
+                "description": "Only trades with at least this PnL."
+              },
+              "is_backtest": {
+                "type": "boolean",
+                "description": "true: only backtest trades; false: only bot trades."
+              },
+              "backtest_id": {
+                "type": "string",
+                "description": "Only the trades of this one backtest run. Leave it out otherwise."
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "filters"
+        ],
+        "additionalProperties": false
+      }
     },
     {
       "tool": "quantsuite.algo.run_backtest",
@@ -1040,6 +1163,84 @@
       "command": "plugin:algo|run_backtest",
       "description": "Backtest a strategy. Compute only - places no orders. Fetching candles can take minutes: the call waits up to 30 minutes.",
       "sideEffects": "compute",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "config": {
+            "type": "object",
+            "description": "The backtest.",
+            "properties": {
+              "strategy_id": {
+                "type": "string",
+                "description": "From list_strategies."
+              },
+              "exchange": {
+                "type": "string",
+                "enum": [
+                  "binance",
+                  "bybit"
+                ],
+                "description": "Where the candles come from."
+              },
+              "exchange_id": {
+                "type": "string",
+                "description": "Optional: a connected exchange's id; it then sets the provider."
+              },
+              "pair": {
+                "type": "string",
+                "description": "e.g. BTC/USDT."
+              },
+              "timeframe": {
+                "type": "string",
+                "enum": [
+                  "1m",
+                  "5m",
+                  "15m",
+                  "1h",
+                  "4h",
+                  "1d",
+                  "1w"
+                ]
+              },
+              "start_date": {
+                "type": "string",
+                "description": "YYYY-MM-DD (or YYYY-MM-DD HH:MM:SS), UTC."
+              },
+              "end_date": {
+                "type": "string",
+                "description": "YYYY-MM-DD (or YYYY-MM-DD HH:MM:SS), UTC; a date means its end of day."
+              },
+              "initial_capital": {
+                "type": "number",
+                "description": "Starting capital in the quote currency, e.g. 10000."
+              },
+              "commission": {
+                "type": "number",
+                "description": "Fee per trade in percent: 0.1 is 0.1 %."
+              },
+              "strategy_params": {
+                "type": "object",
+                "description": "Optional overrides of the strategy's parameters."
+              }
+            },
+            "required": [
+              "strategy_id",
+              "exchange",
+              "pair",
+              "timeframe",
+              "start_date",
+              "end_date",
+              "initial_capital",
+              "commission"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "config"
+        ],
+        "additionalProperties": false
+      },
       "timeoutSecs": 1800
     },
     {
@@ -1664,6 +1865,23 @@
       "command": "plugin:systems|run_backtest",
       "description": "Run a rotation backtest for a saved system (systemId from list_systems). Without config it runs the system's saved run config, i.e. its configured range; pass config only to try a changed one. Takes minutes on long ranges: the call waits up to 30 minutes for the result. Places no orders.",
       "sideEffects": "compute",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "systemId": {
+            "type": "string",
+            "description": "The system's id, from list_systems."
+          },
+          "config": {
+            "type": "object",
+            "description": "Optional: a run config to try instead of the saved one (same shape as the system's saved config). Omit to use the saved config."
+          }
+        },
+        "required": [
+          "systemId"
+        ],
+        "additionalProperties": false
+      },
       "timeoutSecs": 1800
     },
     {
@@ -1673,6 +1891,23 @@
       "command": "plugin:systems|live_eval",
       "description": "Score today's universe for a system without trading (systemId from list_systems). Without config it uses the system's saved run config. Can take minutes: the call waits up to 30 minutes.",
       "sideEffects": "compute",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "systemId": {
+            "type": "string",
+            "description": "The system's id, from list_systems."
+          },
+          "config": {
+            "type": "object",
+            "description": "Optional: a run config to try instead of the saved one (same shape as the system's saved config). Omit to use the saved config."
+          }
+        },
+        "required": [
+          "systemId"
+        ],
+        "additionalProperties": false
+      },
       "timeoutSecs": 1800
     },
     {
@@ -3257,7 +3492,28 @@
       "name": "run_command",
       "command": "plugin:console|run_command",
       "description": "Run a shell command in a one-shot process and return its output and exit code. Requires the setting `console / agent.exec.enabled` to be on; it ships off.",
-      "sideEffects": "external"
+      "sideEffects": "external",
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "command"
+        ],
+        "properties": {
+          "command": {
+            "type": "string",
+            "description": "The command line to run."
+          },
+          "cwd": {
+            "type": "string",
+            "description": "Absolute working folder; default the suite's own."
+          },
+          "timeoutMs": {
+            "type": "integer",
+            "description": "Stop after this many milliseconds: default 30000, at most 300000."
+          }
+        },
+        "additionalProperties": false
+      }
     }
   ]
 }

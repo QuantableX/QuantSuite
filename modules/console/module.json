@@ -30,14 +30,15 @@
       "command": "plugin:console|run_command",
       "description": "Run a shell command in a one-shot process and return its output and exit code. Requires the setting `console / agent.exec.enabled` to be on; it ships off.",
       "sideEffects": "external",
-      "schema": {
+      "inputSchema": {
         "type": "object",
         "required": ["command"],
         "properties": {
-          "command": { "type": "string" },
-          "cwd": { "type": "string" },
-          "timeoutMs": { "type": "number" }
-        }
+          "command": { "type": "string", "description": "The command line to run." },
+          "cwd": { "type": "string", "description": "Absolute working folder; default the suite's own." },
+          "timeoutMs": { "type": "integer", "description": "Stop after this many milliseconds: default 30000, at most 300000." }
+        },
+        "additionalProperties": false
       }
     }
   ],

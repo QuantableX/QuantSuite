@@ -139,8 +139,14 @@ for (const dir of dirs) {
     if (typeof m.appOrder !== 'number') fail(dir, 'missing required field "appOrder" (position inside its app)')
   }
 
+  // A misspelt key is silently ignored by everything downstream: console's
+  // run_command once declared its arguments under "schema", so no agent saw them.
+  const CAPABILITY_KEYS = ['name', 'command', 'description', 'sideEffects', 'inputSchema', 'timeoutSecs']
   for (const c of m.capabilities ?? []) {
     if (!c.name || !c.command) fail(dir, `capability needs both "name" and "command"`)
+    for (const key of Object.keys(c))
+      if (!CAPABILITY_KEYS.includes(key))
+        fail(dir, `capability "${c.name}" has unknown key "${key}" (allowed: ${CAPABILITY_KEYS.join(', ')})`)
     if (c.command && m.plugin && !c.command.startsWith(`plugin:${m.plugin}|`))
       fail(dir, `capability "${c.name}" command must start with "plugin:${m.plugin}|"`)
     if (c.sideEffects && !['read', 'compute', 'write', 'external'].includes(c.sideEffects))
