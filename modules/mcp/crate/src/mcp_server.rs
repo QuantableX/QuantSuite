@@ -2748,6 +2748,107 @@ async fn mcp_delete_handler(
 }
 
 /// POST /mcp — JSON-RPC over HTTP (used by Codex CLI, Gemini CLI, etc.)
+/// A request still running after this long is answered as an SSE stream when
+/// the client accepts one (MCP streamable HTTP): the headers go out at once and
+/// the connection carries a keepalive, so clients with header or idle timeouts
+/// (Node's fetch gives up after ~300 s) wait for a 30-minute backtest instead
+/// of dropping it. Faster requests keep their plain JSON answer.
+const STREAM_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+/// Keepalive comment and progress notification interval of such a stream.
+const STREAM_PULSE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Whether the client's `Accept` header admits an SSE answer.
+fn accepts_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(axum::http::header::ACCEPT)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|part| part.trim().to_ascii_lowercase().starts_with("text/event-stream"))
+}
+
+/// The request's `_meta.progressToken`, when the client asked for progress.
+fn progress_token(params: Option<&Value>) -> Option<Value> {
+    params?
+        .get("_meta")?
+        .get("progressToken")
+        .filter(|token| token.is_string() || token.is_number())
+        .cloned()
+}
+
+enum RpcAnswer {
+    /// Finished in time (or the client takes no stream): answer as JSON.
+    Ready(Value),
+    /// Still running: an SSE response that ends with the JSON-RPC answer.
+    Streaming(axum::response::Response),
+}
+
+/// Runs one JSON-RPC request. If it is still running after `after` and the
+/// client accepts SSE, the answer becomes a stream: a keepalive comment every
+/// `pulse`, a `notifications/progress` with the elapsed seconds when the client
+/// sent a progress token, then the answer itself. Dropping the response (the
+/// client went away) drops the work, exactly like dropping a JSON request.
+async fn answer_or_stream<W, D>(
+    work: W,
+    stream_ok: bool,
+    token: Option<Value>,
+    after: std::time::Duration,
+    pulse: std::time::Duration,
+    on_done: D,
+) -> RpcAnswer
+where
+    W: std::future::Future<Output = Value> + Send + 'static,
+    D: FnOnce(&Value) + Send + 'static,
+{
+    let started = std::time::Instant::now();
+    let mut work = Box::pin(work);
+    if !stream_ok {
+        return RpcAnswer::Ready(work.await);
+    }
+    if let Ok(response) = tokio::time::timeout(after, &mut work).await {
+        return RpcAnswer::Ready(response);
+    }
+    let stream = async_stream::stream! {
+        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + pulse, pulse);
+        let response = loop {
+            tokio::select! {
+                response = &mut work => break response,
+                _ = ticker.tick() => {
+                    if let Some(token) = &token {
+                        let seconds = started.elapsed().as_secs();
+                        let note = json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/progress",
+                            "params": {
+                                "progressToken": token,
+                                "progress": seconds,
+                                "message": format!("still running after {seconds}s"),
+                            },
+                        });
+                        yield Ok::<_, std::convert::Infallible>(Event::default().event("message").data(note.to_string()));
+                    }
+                }
+            }
+        };
+        on_done(&response);
+        if !response.is_null() {
+            yield Ok(Event::default().event("message").data(serde_json::to_string(&response).unwrap_or_default()));
+        }
+    };
+    RpcAnswer::Streaming(
+        Sse::new(stream)
+            .keep_alive(KeepAlive::new().interval(pulse).text("keepalive"))
+            .into_response(),
+    )
+}
+
+fn log_rpc_response(state: &McpServerState, response: &Value) {
+    let content = serde_json::to_string(response).unwrap_or_default();
+    if let Ok(mut store) = state.log_store.lock() {
+        store.add(LogDirection::Out, "mcp-server".to_string(), "rpc".to_string(), content);
+    }
+}
+
 async fn mcp_post_handler(
     AxumState(state): AxumState<McpServerState>,
     Query(caller): Query<CallerQuery>,
@@ -2788,6 +2889,35 @@ async fn mcp_post_handler(
     }
 
     let is_notification = request.id.is_none();
+
+    // A request (not initialize, not a notification) may run long — a
+    // backtest over the agent broker takes minutes: stream it past
+    // STREAM_AFTER when the client accepts SSE.
+    if !is_initialize && !is_notification {
+        let token = progress_token(request.params.as_ref());
+        let stream_ok = accepts_event_stream(&req_headers);
+        let work = {
+            let state = state.clone();
+            let session = session_header.clone();
+            let pilot = caller.pilot.clone();
+            async move { handle_rpc(&state, &request, session.as_deref(), pilot.as_deref()).await }
+        };
+        let log_state = state.clone();
+        let on_done = move |response: &Value| {
+            if !response.is_null() {
+                log_rpc_response(&log_state, response);
+            }
+        };
+        return match answer_or_stream(work, stream_ok, token, STREAM_AFTER, STREAM_PULSE, on_done).await {
+            RpcAnswer::Streaming(response) => response,
+            RpcAnswer::Ready(response) if response.is_null() => axum::http::StatusCode::ACCEPTED.into_response(),
+            RpcAnswer::Ready(response) => {
+                log_rpc_response(&state, &response);
+                Json(response).into_response()
+            }
+        };
+    }
+
     let response = handle_rpc(&state, &request, session_header.as_deref(), caller.pilot.as_deref()).await;
 
     // Notifications → 202 Accepted, no body
@@ -2795,18 +2925,7 @@ async fn mcp_post_handler(
         return axum::http::StatusCode::ACCEPTED.into_response();
     }
 
-    // Log outgoing response
-    {
-        let content = serde_json::to_string(&response).unwrap_or_default();
-        if let Ok(mut store) = state.log_store.lock() {
-            store.add(
-                LogDirection::Out,
-                "mcp-server".to_string(),
-                "rpc".to_string(),
-                content,
-            );
-        }
-    }
+    log_rpc_response(&state, &response);
 
     // For initialize: generate a session ID, map it to this client, and return
     // the Mcp-Session-Id header so subsequent requests can be attributed.
@@ -2976,6 +3095,101 @@ pub async fn start_mcp_server(
 
 #[cfg(test)]
 mod tests {
+    mod streaming {
+        use super::super::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        const AFTER: Duration = Duration::from_millis(60);
+        const PULSE: Duration = Duration::from_millis(25);
+
+        fn answer() -> Value {
+            json!({ "jsonrpc": "2.0", "id": 7, "result": { "content": [{ "type": "text", "text": "backtest done" }] } })
+        }
+
+        fn slow(ms: u64) -> impl std::future::Future<Output = Value> + Send + 'static {
+            async move {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                answer()
+            }
+        }
+
+        async fn body_of(response: axum::response::Response) -> (String, String) {
+            let kind = response
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (kind, String::from_utf8(bytes.to_vec()).unwrap())
+        }
+
+        #[test]
+        fn accept_header_decides_whether_a_stream_is_allowed() {
+            let mut headers = HeaderMap::new();
+            assert!(!accepts_event_stream(&headers));
+            headers.insert(axum::http::header::ACCEPT, HeaderValue::from_static("application/json"));
+            assert!(!accepts_event_stream(&headers));
+            headers.insert(axum::http::header::ACCEPT, HeaderValue::from_static("application/json, Text/Event-Stream"));
+            assert!(accepts_event_stream(&headers));
+        }
+
+        #[test]
+        fn progress_token_is_read_from_meta() {
+            assert_eq!(progress_token(Some(&json!({ "_meta": { "progressToken": 3 } }))), Some(json!(3)));
+            assert_eq!(progress_token(Some(&json!({ "_meta": { "progressToken": "t" } }))), Some(json!("t")));
+            assert_eq!(progress_token(Some(&json!({ "_meta": { "progressToken": {} } }))), None);
+            assert_eq!(progress_token(Some(&json!({ "name": "x" }))), None);
+            assert_eq!(progress_token(None), None);
+        }
+
+        #[tokio::test]
+        async fn a_fast_request_stays_plain_json() {
+            match answer_or_stream(slow(0), true, Some(json!(1)), AFTER, PULSE, |_| {}).await {
+                RpcAnswer::Ready(value) => assert_eq!(value, answer()),
+                RpcAnswer::Streaming(_) => panic!("a fast request must not stream"),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_slow_request_without_sse_accept_waits_for_json() {
+            match answer_or_stream(slow(150), false, Some(json!(1)), AFTER, PULSE, |_| {}).await {
+                RpcAnswer::Ready(value) => assert_eq!(value, answer()),
+                RpcAnswer::Streaming(_) => panic!("the client takes no stream"),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_slow_request_streams_keepalive_progress_and_the_answer() {
+            let done = std::sync::Arc::new(AtomicBool::new(false));
+            let flag = done.clone();
+            let RpcAnswer::Streaming(response) =
+                answer_or_stream(slow(200), true, Some(json!("tok")), AFTER, PULSE, move |_| flag.store(true, Ordering::SeqCst)).await
+            else {
+                panic!("a slow request must stream");
+            };
+            let (kind, body) = body_of(response).await;
+            assert!(kind.starts_with("text/event-stream"), "{kind}");
+            assert!(body.contains("notifications/progress") && body.contains("\"progressToken\":\"tok\""), "{body}");
+            let last = body.lines().filter(|line| line.starts_with("data:")).last().unwrap();
+            let last: Value = serde_json::from_str(last.trim_start_matches("data:").trim()).unwrap();
+            assert_eq!(last, answer());
+            assert!(done.load(Ordering::SeqCst), "the answer is logged once it is sent");
+        }
+
+        #[tokio::test]
+        async fn without_a_token_the_stream_carries_only_the_answer() {
+            let RpcAnswer::Streaming(response) = answer_or_stream(slow(150), true, None, AFTER, PULSE, |_| {}).await else {
+                panic!("a slow request must stream");
+            };
+            let (_, body) = body_of(response).await;
+            assert!(!body.contains("notifications/progress"), "{body}");
+            let data: Vec<_> = body.lines().filter(|line| line.starts_with("data:")).collect();
+            assert_eq!(data.len(), 1, "{body}");
+        }
+    }
+
     #[test]
     fn approval_mode_blocks_self_approval_and_stage_skips() {
         use super::*;
