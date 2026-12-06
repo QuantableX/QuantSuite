@@ -52,8 +52,12 @@ https://github.com/QuantableX/QuantSuite/releases/latest/download/latest.json
 ```
 
 The signed updater uses NSIS on Windows, the universal application archive on
-macOS, and AppImage on Linux. Both macOS architecture entries point to the same
-universal archive. Debian/RPM users install the next package manually. The main
+macOS, and on Linux the package type that is installed: `linux-x86_64-deb` and
+`linux-x86_64-rpm` serve the signed `.deb` and `.rpm`, and `linux-x86_64` serves
+the AppImage. The updater reads the installed type from the binary and tries
+`linux-x86_64-<type>` first. Package updates run `dpkg -i` or `rpm -U` behind a
+pkexec password prompt. Both macOS architecture entries point to the same
+universal archive. The main
 window checks once per start; installing is always user initiated, from the
 download button in the home topbar or Settings → General. There are no
 module-local update commands or background checks of legacy repositories.

@@ -3107,11 +3107,9 @@ mod tests {
             json!({ "jsonrpc": "2.0", "id": 7, "result": { "content": [{ "type": "text", "text": "backtest done" }] } })
         }
 
-        fn slow(ms: u64) -> impl std::future::Future<Output = Value> + Send + 'static {
-            async move {
-                tokio::time::sleep(Duration::from_millis(ms)).await;
-                answer()
-            }
+        async fn slow(ms: u64) -> Value {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            answer()
         }
 
         async fn body_of(response: axum::response::Response) -> (String, String) {
@@ -3172,7 +3170,7 @@ mod tests {
             let (kind, body) = body_of(response).await;
             assert!(kind.starts_with("text/event-stream"), "{kind}");
             assert!(body.contains("notifications/progress") && body.contains("\"progressToken\":\"tok\""), "{body}");
-            let last = body.lines().filter(|line| line.starts_with("data:")).last().unwrap();
+            let last = body.lines().rfind(|line| line.starts_with("data:")).unwrap();
             let last: Value = serde_json::from_str(last.trim_start_matches("data:").trim()).unwrap();
             assert_eq!(last, answer());
             assert!(done.load(Ordering::SeqCst), "the answer is logged once it is sent");

@@ -1,6 +1,7 @@
 mod capture;
 mod config;
 mod layout;
+mod pointer_exit;
 mod proximity;
 mod resilience;
 mod speech;
@@ -453,7 +454,7 @@ fn forward_pointer_leave(window: &WebviewWindow) {
 /// Whether the pointer is over `widget`'s window right now. A pointer on a
 /// surface XWayland does not own (a Wayland app, the shell) reads as outside.
 #[cfg(target_os = "linux")]
-fn pointer_over(widget: &gtk::Widget) -> bool {
+pub(crate) fn pointer_over(widget: &gtk::Widget) -> bool {
     use gtk::prelude::*;
     let Some(own) = widget.window() else { return false };
     gtk::gdk::Display::default()
@@ -1383,7 +1384,10 @@ async fn create_dual_window(app: tauri::AppHandle, monitor_index: Option<usize>)
 
     proximity::register(&window)?;
     #[cfg(target_os = "linux")]
-    forward_pointer_leave(&window);
+    {
+        forward_pointer_leave(&window);
+        pointer_exit::watch(&window);
+    }
     watch_renderer(&window);
     resilience::guard(&window);
     watch_first_reveal(app.clone(), "dual-right");
@@ -1979,7 +1983,10 @@ fn create_hud_window(app: &tauri::AppHandle) -> Result<(), String> {
 
     proximity::register(&window)?;
     #[cfg(target_os = "linux")]
-    forward_pointer_leave(&window);
+    {
+        forward_pointer_leave(&window);
+        pointer_exit::watch(&window);
+    }
     watch_renderer(&window);
     resilience::guard(&window);
     watch_first_reveal(app.clone(), HUD_WINDOW);

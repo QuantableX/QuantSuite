@@ -121,9 +121,11 @@ jobs:
             target/**/release/bundle/macos/*.app.tar.gz
             target/**/release/bundle/macos/*.sig
             target/**/release/bundle/deb/*.deb
+            target/**/release/bundle/deb/*.sig
             target/**/release/bundle/appimage/*.AppImage
             target/**/release/bundle/appimage/*.sig
             target/**/release/bundle/rpm/*.rpm
+            target/**/release/bundle/rpm/*.sig
 
   release:
     needs: [validate, build]
