@@ -740,30 +740,30 @@ fn starting_capital(
     }
 }
 
-/// One attempt at the run of `system` for the close at `close`.
-/// `Ok(None)`: the data is not there yet and the window is still open.
-pub fn attempt(app: &AppHandle<Wry>, system_id: &str, close: NaiveDate) -> Result<Option<RunRecord>, String> {
-    // One trader: a PC that became a client leaves the run to the server.
-    if qs_core::server::executors_allowed().is_err() {
-        return Ok(None);
-    }
-    let state = app.state::<AppState>();
-    let row = {
-        let db = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
-        load_row(&db, system_id)?
-    };
-    let Some(row) = row.filter(|r| r.settings.mode != ExecMode::Off) else { return Ok(None) };
-    let settings = row.settings.clone();
-    let exchange_id = settings.exchange_id.clone().ok_or("no account chosen")?;
-    let (provider, testnet) = {
-        let db = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
-        exchange_provider(&db, &exchange_id)?
-    };
-    let market = settings.market_type();
-    let quote = quote_for(&provider);
-    let live = settings.mode == ExecMode::Live;
-    let rt = parse_run_time(&settings.run_time)?;
+/// What one system decides for a close: its target, the prices it was judged
+/// at, and whether its data was fresh.
+struct Decision {
+    target: Target,
+    notes: Vec<String>,
+    reference_prices: BTreeMap<String, f64>,
+    fresh: Result<(), String>,
+    signal: Value,
+}
 
+/// The decision of `system_id` for the close at `close`, for the books of
+/// `owner_id` (the system itself, or its slice of a fund). `Ok(None)`: the
+/// data is not there yet and the window is still open.
+fn decide(
+    app: &AppHandle<Wry>,
+    system_id: &str,
+    owner_id: &str,
+    close: NaiveDate,
+    window: DateTime<Utc>,
+    venue_market: &VenueMarket,
+    public: &dyn ExecutionVenue,
+) -> Result<Option<Decision>, String> {
+    let state = app.state::<AppState>();
+    let (market, quote) = (venue_market.market, venue_market.quote);
     // The signal.
     let config = qs_mod_systems::signals::run_config(app, system_id)?;
     let rebalance_daily = portfolio_rebalances_daily(&config);
@@ -771,7 +771,6 @@ pub fn attempt(app: &AppHandle<Wry>, system_id: &str, close: NaiveDate) -> Resul
     let signal = parse_signal(&result)?;
 
     // Coverage and freshness, from the venue's public data.
-    let public = crate::venues::public(&provider, testnet, market)?;
     let listed: HashSet<String> = public
         .instruments()?
         .into_iter()
@@ -780,13 +779,11 @@ pub fn attempt(app: &AppHandle<Wry>, system_id: &str, close: NaiveDate) -> Resul
         .collect();
     let is_listed = |coin: &str| listed.contains(&coin.to_uppercase());
     let closed_day = close - ChronoDuration::days(1);
-    let venue_market = VenueMarket { provider: &provider, testnet, market, quote };
-    let mut closes = reference_closes(&venue_market, &signal.scored, closed_day, &is_listed);
+    let mut closes = reference_closes(venue_market, &signal.scored, closed_day, &is_listed);
     if let (true, Some(c)) = (signal.single_asset, signal.close) {
         closes.insert(signal.scored[0].clone(), c);
     }
     let fresh = freshness(&signal, close, &closes);
-    let window = window_end(close, rt, settings.retry_hours);
     if let Err(why) = &fresh {
         if Utc::now() + RETRY_EVERY < window {
             log::info!(target: "algo", "manual {system_id} {close}: waiting for data ({why})");
@@ -808,7 +805,7 @@ pub fn attempt(app: &AppHandle<Wry>, system_id: &str, close: NaiveDate) -> Resul
             let (weights, mut notes) = portfolio_weights(weights, quote, &is_listed);
             let previous = {
                 let db = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
-                exec_store::previous_run(&db, &owner(system_id), &close.to_string())?
+                exec_store::previous_run(&db, owner_id, &close.to_string())?
             };
             let mut p = PortfolioTarget { weights, rebalance: true };
             let (rebalance, why) = portfolio_rebalance(rebalance_daily, previous.as_ref(), &p);
@@ -824,22 +821,76 @@ pub fn attempt(app: &AppHandle<Wry>, system_id: &str, close: NaiveDate) -> Resul
             late_paths.join(", ")
         ));
     }
-    let mut reference_prices: std::collections::BTreeMap<String, f64> = closes.into_iter().collect();
+    let mut reference_prices: BTreeMap<String, f64> = closes.into_iter().collect();
     reference_prices.insert(quote.into(), 1.0);
+    let mut signal_json = json!({
+        "asOf": signal.as_of,
+        "best": result.get("best"),
+        "scores": result.get("scores"),
+        "marketFilter": result.get("marketFilter"),
+        "singleAssetSignal": result.get("singleAssetSignal"),
+        "freshness": fresh.as_ref().err(),
+        "notes": notes,
+    });
+    // Portfolio mode: the engine's weights stay with the run (Live Eval's expected holdings).
+    if let (Some(weights), Some(object)) = (result.get("portfolioTarget"), signal_json.as_object_mut()) {
+        object.insert("portfolioTarget".into(), weights.clone());
+    }
+    Ok(Some(Decision { target, notes, reference_prices, fresh, signal: signal_json }))
+}
+
+/// Test networks trade play money at prices of their own (testnet ETH was
+/// 499 USDC against a 120 close on 2026-11-04): the 2 % check against the
+/// data source would stop every run there, so it compares with the venue's mid.
+fn testnet_prices(venue: &dyn ExecutionVenue, prices: &mut BTreeMap<String, f64>, quote: &str, notes: &mut Vec<String>) {
+    for (coin, price) in prices.iter_mut().filter(|(c, _)| !c.eq_ignore_ascii_case(quote)) {
+        if let Some(mid) = venue.instrument(&format!("{coin}/{quote}")).and_then(|i| venue.order_book(&i)).ok().and_then(|b| b.mid()) {
+            *price = mid;
+        }
+    }
+    notes.push("test network: its prices are its own, so the price check compares with the venue's mid".into());
+}
+
+/// One attempt at the run of `system` (or a fund, `fund:<id>`) for the close at `close`.
+/// `Ok(None)`: the data is not there yet and the window is still open.
+pub fn attempt(app: &AppHandle<Wry>, system_id: &str, close: NaiveDate) -> Result<Option<RunRecord>, String> {
+    // One trader: a PC that became a client leaves the run to the server.
+    if qs_core::server::executors_allowed().is_err() {
+        return Ok(None);
+    }
+    if let Some(fund_id) = system_id.strip_prefix(FUND_PREFIX) {
+        return attempt_fund(app, system_id, fund_id, close);
+    }
+    let state = app.state::<AppState>();
+    let row = {
+        let db = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
+        load_row(&db, system_id)?
+    };
+    let Some(row) = row.filter(|r| r.settings.mode != ExecMode::Off) else { return Ok(None) };
+    let settings = row.settings.clone();
+    let exchange_id = settings.exchange_id.clone().ok_or("no account chosen")?;
+    let (provider, testnet) = {
+        let db = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
+        exchange_provider(&db, &exchange_id)?
+    };
+    let market = settings.market_type();
+    let quote = quote_for(&provider);
+    let live = settings.mode == ExecMode::Live;
+    let rt = parse_run_time(&settings.run_time)?;
+    let public = crate::venues::public(&provider, testnet, market)?;
+    let venue_market = VenueMarket { provider: &provider, testnet, market, quote };
+    let window = window_end(close, rt, settings.retry_hours);
+    let Some(Decision { target, mut notes, mut reference_prices, fresh, signal }) =
+        decide(app, system_id, &owner(system_id), close, window, &venue_market, public.as_ref())?
+    else {
+        return Ok(None);
+    };
     let account = if live { Some(live_venue(&state, &exchange_id, market, settings.leverage)?) } else { None };
     if let (true, Some(venue)) = (testnet, account.as_deref()) {
-        // Test networks trade play money at prices of their own (testnet
-        // ETH was 499 USDC against a 120 close on 2026-11-04): the 2 % check
-        // against the data source would stop every run there.
-        for (coin, price) in reference_prices.iter_mut().filter(|(c, _)| !c.eq_ignore_ascii_case(quote)) {
-            if let Some(mid) = venue.instrument(&format!("{coin}/{quote}")).and_then(|i| venue.order_book(&i)).ok().and_then(|b| b.mid()) {
-                *price = mid;
-            }
-        }
-        notes.push("test network: its prices are its own, so the price check compares with the venue's mid".into());
+        testnet_prices(venue, &mut reference_prices, quote, &mut notes);
     }
     let (initial_capital, initial_holdings) = starting_capital(&settings, account.as_deref(), quote)?;
-    let mut req = RunRequest {
+    let req = RunRequest {
         run_id: run_id(system_id, close),
         owner: owner(system_id),
         exchange_id: exchange_id.clone(),
@@ -851,33 +902,12 @@ pub fn attempt(app: &AppHandle<Wry>, system_id: &str, close: NaiveDate) -> Resul
         armed: row.armed,
         account_belongs: true,
         close_date: Some(close.to_string()),
-        signal: json!({
-            "asOf": signal.as_of,
-            "best": result.get("best"),
-            "scores": result.get("scores"),
-            "marketFilter": result.get("marketFilter"),
-            "singleAssetSignal": result.get("singleAssetSignal"),
-            "freshness": fresh.as_ref().err(),
-            "notes": notes,
-        }),
+        signal,
         initial_capital,
         initial_holdings,
         leverage: if market == MarketType::Perp { settings.leverage } else { 1.0 },
     };
-    // Portfolio mode: the engine's weights stay with the run (Live Eval's expected holdings).
-    if let (Some(weights), Some(signal)) = (result.get("portfolioTarget"), req.signal.as_object_mut()) {
-        signal.insert("portfolioTarget".into(), weights.clone());
-    }
-    let min_liquidation_distance = state
-        .settings
-        .lock()
-        .map(|s| s.perp_min_liquidation_distance_pct / 100.0)
-        .unwrap_or(GuardConfig::default().min_liquidation_distance);
-    let engine = Engine::new(GuardConfig {
-        max_order_value: settings.max_order_value,
-        daily_turnover_cap: settings.daily_turnover_cap,
-        min_liquidation_distance,
-    });
+    let engine = run_engine(&state, &settings);
     let store = SqliteStore { conn: &state.db };
     let record = match &account {
         Some(venue) => engine.run(&store, venue.as_ref(), &req)?,
@@ -902,6 +932,309 @@ pub fn attempt(app: &AppHandle<Wry>, system_id: &str, close: NaiveDate) -> Resul
         store.save_run(&record)?;
     }
     Ok(Some(record))
+}
+
+/// The engine with a row's own limits and the app's perp margin setting.
+fn run_engine(state: &AppState, settings: &ManualSettings) -> Engine {
+    let min_liquidation_distance = state
+        .settings
+        .lock()
+        .map(|s| s.perp_min_liquidation_distance_pct / 100.0)
+        .unwrap_or(GuardConfig::default().min_liquidation_distance);
+    Engine::new(GuardConfig {
+        max_order_value: settings.max_order_value,
+        daily_turnover_cap: settings.daily_turnover_cap,
+        min_liquidation_distance,
+    })
+}
+
+// ── funds (card f338e314) ───────────────────────────────────────────────────
+
+/// A fund's Execution row is `fund:<fund id>` in the same table as the systems'.
+pub const FUND_PREFIX: &str = "fund:";
+
+/// The systems of a saved fund that still exist.
+fn fund_members(app: &AppHandle<Wry>, fund: &Value) -> Vec<String> {
+    let known: HashSet<String> = qs_mod_systems::signals::systems(app).into_iter().map(|(id, _)| id).collect();
+    fund.get("members")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|id| known.contains(*id))
+        .map(String::from)
+        .collect()
+}
+
+/// Members whose own Execution is not Off: a system trades either by itself or through a fund, never both.
+fn members_trading_alone(conn: &Connection, members: &[String]) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for m in members {
+        if load_row(conn, m)?.is_some_and(|r| r.settings.mode != ExecMode::Off) {
+            out.push(m.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// The funds (ids) with Execution on that hold `system_id`.
+fn active_funds_holding(app: &AppHandle<Wry>, conn: &Connection, system_id: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for (fund_id, name, members) in qs_mod_systems::signals::funds(app) {
+        if members.iter().any(|m| m == system_id)
+            && load_row(conn, &format!("{FUND_PREFIX}{fund_id}"))?.is_some_and(|r| r.settings.mode != ExecMode::Off)
+        {
+            out.push(name);
+        }
+    }
+    Ok(out)
+}
+
+/// The fund's rebalance rule between two closes: a new week, month or quarter.
+pub fn fund_rebalances(rule: &str, previous: NaiveDate, close: NaiveDate) -> bool {
+    use chrono::Datelike;
+    // The day a close judges is the day before it, as in the backtest.
+    let (a, b) = (previous - ChronoDuration::days(1), close - ChronoDuration::days(1));
+    match rule {
+        "weekly" => a.iso_week() != b.iso_week(),
+        "monthly" => (a.year(), a.month()) != (b.year(), b.month()),
+        "quarterly" => (a.year(), (a.month() - 1) / 3) != (b.year(), (b.month() - 1) / 3),
+        _ => false,
+    }
+}
+
+/// The method's split of the fund today: Equal and Fixed % from the fund itself, the performance methods from the
+/// engine's fund evaluation through today (the split decided at the last close).
+fn method_split(app: &AppHandle<Wry>, fund_id: &str, fund: &Value, members: &[String]) -> Result<BTreeMap<String, f64>, String> {
+    match fund.get("method").and_then(Value::as_str).unwrap_or("equal") {
+        "equal" => Ok(members.iter().map(|m| (m.clone(), 1.0 / members.len() as f64)).collect()),
+        "fixed" => Ok(members
+            .iter()
+            .map(|m| (m.clone(), fund.pointer(&format!("/fixedPct/{m}")).and_then(Value::as_f64).unwrap_or(0.0) / 100.0))
+            .collect()),
+        _ => {
+            let result = qs_mod_systems::signals::fund_live(app, fund_id)?;
+            let rows = result.pointer("/fund/members").and_then(Value::as_array).ok_or("the fund evaluation has no split")?;
+            Ok(rows
+                .iter()
+                .filter_map(|r| Some((r.get("id")?.as_str()?.to_string(), r.get("targetShare")?.as_f64()?)))
+                .filter(|(m, _)| members.contains(m))
+                .collect())
+        }
+    }
+}
+
+/// What every owner's books hold of `asset` on an account.
+fn booked(conn: &Connection, exchange_id: &str, asset: &str) -> Result<f64, String> {
+    conn.query_row(
+        "SELECT COALESCE(SUM(qty), 0) FROM execution_holdings WHERE exchange_id = ?1 AND UPPER(asset) = UPPER(?2)",
+        params![exchange_id, asset],
+        |r| r.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+/// One attempt at a fund's day: every member's decision, then `execution::fund::run_day`.
+fn attempt_fund(app: &AppHandle<Wry>, row_id: &str, fund_id: &str, close: NaiveDate) -> Result<Option<RunRecord>, String> {
+    use crate::execution::fund::{self as fund_exec, FundDay, SliceDay, MIN_MOVE};
+    let state = app.state::<AppState>();
+    let row = {
+        let db = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
+        load_row(&db, row_id)?
+    };
+    let Some(row) = row.filter(|r| r.settings.mode != ExecMode::Off) else { return Ok(None) };
+    let settings = row.settings.clone();
+    if settings.market_type() != MarketType::Spot {
+        return Err("A fund trades on spot.".into());
+    }
+    let fund = qs_mod_systems::signals::fund(app, fund_id)?;
+    let members = fund_members(app, &fund);
+    if members.is_empty() {
+        return Err("This fund has no systems left.".into());
+    }
+    {
+        let db = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
+        let alone = members_trading_alone(&db, &members)?;
+        if !alone.is_empty() {
+            return Err(format!("{} trade(s) on their own: set their Execution to Off, or take them out of the fund", alone.join(", ")));
+        }
+    }
+    let exchange_id = settings.exchange_id.clone().ok_or("no account chosen")?;
+    let (provider, testnet) = {
+        let db = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
+        exchange_provider(&db, &exchange_id)?
+    };
+    let quote = quote_for(&provider);
+    let live = settings.mode == ExecMode::Live;
+    let rt = parse_run_time(&settings.run_time)?;
+    let public = crate::venues::public(&provider, testnet, MarketType::Spot)?;
+    let venue_market = VenueMarket { provider: &provider, testnet, market: MarketType::Spot, quote };
+    let window = window_end(close, rt, settings.retry_hours);
+    let started_at = crate::execution::engine::now_rfc3339();
+
+    let mut slices = Vec::new();
+    let mut prices = BTreeMap::new();
+    let mut notes = Vec::new();
+    for m in &members {
+        let Some(d) = decide(app, m, &fund_exec::slice_owner(fund_id, m), close, window, &venue_market, public.as_ref())? else {
+            return Ok(None);
+        };
+        prices.extend(d.reference_prices);
+        notes.extend(d.notes.iter().map(|n| format!("{m}: {n}")));
+        slices.push(SliceDay { member: m.clone(), target: d.target, data_fresh: d.fresh.is_ok(), signal: d.signal });
+    }
+    let store = SqliteStore { conn: &state.db };
+    // A coin a slice still holds but no system scored today is valued at the venue's mid.
+    for m in members.iter().map(String::as_str).chain([fund_exec::CASH]) {
+        for asset in store.holdings(&fund_exec::slice_owner(fund_id, m), &exchange_id)?.into_keys() {
+            if !prices.contains_key(&asset) && !asset.eq_ignore_ascii_case(quote) {
+                if let Some(mid) = public.instrument(&format!("{asset}/{quote}")).and_then(|i| public.order_book(&i)).ok().and_then(|b| b.mid()) {
+                    prices.insert(asset, mid);
+                }
+            }
+        }
+    }
+    let account = if live { Some(live_venue(&state, &exchange_id, MarketType::Spot, 1.0)?) } else { None };
+    if let (true, Some(venue)) = (testnet, account.as_deref()) {
+        testnet_prices(venue, &mut prices, quote, &mut notes);
+    }
+    let previous = {
+        let db = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
+        exec_store::previous_run(&db, &owner(row_id), &close.to_string())?
+    };
+    let rule = fund.get("rebalance").and_then(Value::as_str).unwrap_or("monthly");
+    let split_day = match previous.as_ref().and_then(|r| r.close_date.as_deref()).and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()) {
+        Some(before) => fund_rebalances(rule, before, close),
+        None => true,
+    };
+    // New money on the live account: its free cash above what every owner's books hold.
+    let deposit = match account.as_deref() {
+        Some(venue) => {
+            let free = free_balance(&venue.balances()?, quote);
+            // The store takes the database lock itself: ask it before locking here.
+            let first = members.iter().map(String::as_str).chain([fund_exec::CASH]).all(|m| {
+                store.holdings(&fund_exec::slice_owner(fund_id, m), &exchange_id).map(|h| h.is_empty()).unwrap_or(false)
+            });
+            let books = {
+                let db = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
+                booked(&db, &exchange_id, quote)?
+            };
+            // On the very first run the fund's amount is its own money, not a deposit.
+            let capital = if first { fund.get("amount").and_then(Value::as_f64).unwrap_or(0.0) } else { 0.0 };
+            (free - books - capital).max(0.0)
+        }
+        None => 0.0,
+    };
+    let split = if split_day || deposit >= MIN_MOVE { Some(method_split(app, fund_id, &fund, &members)?) } else { None };
+    let day = FundDay {
+        fund_id: fund_id.to_string(),
+        close: close.to_string(),
+        exchange_id: exchange_id.clone(),
+        mode: if live { Mode::Live } else { Mode::Paper },
+        quote: quote.to_string(),
+        armed: row.armed,
+        slices,
+        split,
+        split_day,
+        capital: fund.get("amount").and_then(Value::as_f64).unwrap_or(0.0),
+        deposit,
+        prices,
+    };
+    let engine = run_engine(&state, &settings);
+    let outcome = match &account {
+        Some(venue) => fund_exec::run_day(&engine, &store, venue.as_ref(), &day)?,
+        None => {
+            // Paper: one paper account for the whole fund, like the live one.
+            let paper = PaperVenue::new(
+                public.as_ref(),
+                &state.db,
+                &owner(row_id),
+                &exchange_id,
+                settings.paper_fee_pct / 100.0,
+                settings.paper_slippage_pct / 100.0,
+            );
+            paper.fund_if_empty(quote, day.capital)?;
+            fund_exec::run_day(&engine, &store, &paper, &day)?
+        }
+    };
+    let mut record = fund_exec::day_record(&run_id(row_id, close), &owner(row_id), &day, &outcome, started_at);
+    record.notes.splice(0..0, notes);
+    if day.mode == Mode::Paper {
+        record.notes.push("paper: new money is not simulated; the fund's amount is the paper account".into());
+    }
+    store.save_run(&record)?;
+    Ok(Some(record))
+}
+
+/// A row's name for messages: the system's, or the fund's.
+fn display_name(app: &AppHandle<Wry>, id: &str) -> String {
+    match id.strip_prefix(FUND_PREFIX) {
+        Some(fund_id) => qs_mod_systems::signals::fund(app, fund_id)
+            .ok()
+            .and_then(|f| f.get("name").and_then(Value::as_str).map(|n| format!("Fund {n}")))
+            .unwrap_or_else(|| id.to_string()),
+        None => qs_mod_systems::signals::systems(app).into_iter().find(|(s, _)| s == id).map(|(_, n)| n).unwrap_or_else(|| id.to_string()),
+    }
+}
+
+/// A fund's arming rule: the system rule's mode, paper run and account checks, spot only, no member trading on
+/// its own, and every member robust — or the user's own "I know a member is not robust".
+fn fund_arming_checks(
+    app: &AppHandle<Wry>,
+    fund_id: &str,
+    settings: &ManualSettings,
+    paper_runs: i64,
+    account: Result<String, String>,
+    ack_not_robust: bool,
+) -> Result<Vec<ArmCheck>, String> {
+    let fund = qs_mod_systems::signals::fund(app, fund_id)?;
+    let members = fund_members(app, &fund);
+    let names: HashMap<String, String> = qs_mod_systems::signals::systems(app).into_iter().collect();
+    let name = |m: &str| names.get(m).cloned().unwrap_or_else(|| m.to_string());
+    let mut checks: Vec<ArmCheck> = arming_checks(settings, paper_runs, account, None, true, false)
+        .into_iter()
+        .filter(|c| c.name != "robustness")
+        .collect();
+    let check = |name: &str, ok: bool, detail: String| ArmCheck { name: name.into(), ok, detail };
+    checks.push(check(
+        "spot",
+        settings.market_type() == MarketType::Spot,
+        if settings.market_type() == MarketType::Spot { "spot".into() } else { "a fund trades on spot".into() },
+    ));
+    let alone = {
+        let state = app.state::<AppState>();
+        let db = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
+        members_trading_alone(&db, &members)?
+    };
+    checks.push(check(
+        "members",
+        !members.is_empty() && alone.is_empty(),
+        if members.is_empty() {
+            "the fund has no systems".into()
+        } else if alone.is_empty() {
+            format!("{} system(s), none trading on its own", members.len())
+        } else {
+            format!("{} trade(s) on their own: set their Execution to Off", alone.iter().map(|m| name(m)).collect::<Vec<_>>().join(", "))
+        },
+    ));
+    let weak: Vec<String> = members
+        .iter()
+        .filter(|m| {
+            let key = qs_mod_systems::signals::run_config(app, m).ok().as_ref().and_then(portfolio_key);
+            !robustness_verdict(&research_dir(), m, key.as_ref()).is_some_and(|v| v.robust)
+        })
+        .map(|m| name(m))
+        .collect();
+    checks.push(match (weak.is_empty(), ack_not_robust) {
+        (true, _) => check("robustness", true, "every system is robust".into()),
+        (false, true) => check("robustness", true, format!("{} not robust — armed with \"I know this system is not robust\"", weak.join(", "))),
+        (false, false) => check(
+            "robustness",
+            false,
+            format!("{} not robust (or no System Gauntlet verdict); tick \"I know this system is not robust\" to arm anyway", weak.join(", ")),
+        ),
+    });
+    Ok(checks)
 }
 
 /// What a portfolio holds as shares at the run's prices, largest first:
@@ -1077,11 +1410,7 @@ pub fn start(app: AppHandle<Wry>) {
                         if let Ok(mut f) = flight.lock() {
                             f.remove(&system_id);
                         }
-                        let name = qs_mod_systems::signals::systems(&app2)
-                            .into_iter()
-                            .find(|(id, _)| id == &system_id)
-                            .map(|(_, n)| n)
-                            .unwrap_or_else(|| system_id.clone());
+                        let name = display_name(&app2, &system_id);
                         match outcome {
                             Ok(Some(record)) => {
                                 let orders = {
@@ -1178,6 +1507,32 @@ pub(crate) fn manual_execution_save(
     }
     let cap = state.settings.lock().map(|s| s.perp_max_leverage).unwrap_or(crate::settings::DEFAULT_PERP_MAX_LEVERAGE);
     check_leverage(settings.leverage, cap)?;
+    if settings.mode != ExecMode::Off {
+        match system_id.strip_prefix(FUND_PREFIX) {
+            Some(fund_id) => {
+                if settings.market_type() != MarketType::Spot {
+                    return Err("A fund trades on spot.".into());
+                }
+                let fund = qs_mod_systems::signals::fund(&app, fund_id)?;
+                let alone = members_trading_alone(&db, &fund_members(&app, &fund))?;
+                if !alone.is_empty() {
+                    return Err(format!(
+                        "{} trade(s) on their own. A system trades by itself or through a fund, not both: set its Execution to Off first.",
+                        alone.join(", ")
+                    ));
+                }
+            }
+            None => {
+                let funds = active_funds_holding(&app, &db, &system_id)?;
+                if !funds.is_empty() {
+                    return Err(format!(
+                        "This system trades through the fund {}. A system trades by itself or through a fund, not both: set the fund's Execution to Off first.",
+                        funds.join(", ")
+                    ));
+                }
+            }
+        }
+    }
     save_settings(&db, &system_id, &settings)?;
     let out = view(&db, &system_id, &app);
     drop(db);
@@ -1265,13 +1620,18 @@ pub(crate) async fn manual_execution_arm(
             let cap = crate::venues::wallet_cap_check(&creds)?.map(|c| format!(", {c}")).unwrap_or_default();
             Ok(format!("{}: {:.2} {quote} free{cap}", venue.label(), free_balance(&balances, quote)))
         });
-        // A portfolio system's verdict is its own portfolio config's (card 791a9140).
-        let config = qs_mod_systems::signals::run_config(&app, &system_id).ok();
-        let key = config.as_ref().and_then(portfolio_key);
-        let verdict = robustness_verdict(&research_dir(), &system_id, key.as_ref());
-        // An unreadable config does not block here: a portfolio run on perp refuses as well.
-        let portfolio = key.is_some();
-        let checks = arming_checks(&row.settings, paper_runs, account, verdict.as_ref(), ack, portfolio);
+        let checks = match system_id.strip_prefix(FUND_PREFIX) {
+            Some(fund_id) => fund_arming_checks(&app, fund_id, &row.settings, paper_runs, account, ack)?,
+            None => {
+                // A portfolio system's verdict is its own portfolio config's (card 791a9140).
+                let config = qs_mod_systems::signals::run_config(&app, &system_id).ok();
+                let key = config.as_ref().and_then(portfolio_key);
+                let verdict = robustness_verdict(&research_dir(), &system_id, key.as_ref());
+                // An unreadable config does not block here: a portfolio run on perp refuses as well.
+                let portfolio = key.is_some();
+                arming_checks(&row.settings, paper_runs, account, verdict.as_ref(), ack, portfolio)
+            }
+        };
         let armed = checks.iter().all(|c| c.ok);
         if armed {
             let db = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
@@ -1319,7 +1679,13 @@ pub(crate) fn manual_execution_runs(
     ids.into_iter()
         .filter_map(|id| store.load_run(&id).ok().flatten())
         .map(|run| {
-            let orders = store.orders(&run.id).unwrap_or_default();
+            let mut orders = store.orders(&run.id).unwrap_or_default();
+            // A fund day's orders are its slices' runs' (execution::fund).
+            for slice in run.signal.get("slices").and_then(Value::as_array).into_iter().flatten() {
+                if let Some(id) = slice.get("runId").and_then(Value::as_str) {
+                    orders.extend(store.orders(id).unwrap_or_default());
+                }
+            }
             let summary = summary(&system_id, &run, &orders);
             Ok(RunView { run, orders, summary })
         })
@@ -1377,6 +1743,19 @@ pub(crate) async fn manual_execution_coverage(system_id: String, exchange_id: St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fund_rebalances_on_the_first_close_of_a_new_period() {
+        let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        // A close judges the day before it: the close of 2026-12-02 is the first of December's days.
+        assert!(fund_rebalances("monthly", d("2026-12-01"), d("2026-12-02")));
+        assert!(!fund_rebalances("monthly", d("2026-12-02"), d("2026-12-03")));
+        assert!(fund_rebalances("weekly", d("2026-12-07"), d("2026-12-08")), "Sunday to Monday");
+        assert!(!fund_rebalances("weekly", d("2026-12-08"), d("2026-12-09")));
+        assert!(fund_rebalances("quarterly", d("2026-12-31"), d("2027-01-02")));
+        assert!(!fund_rebalances("quarterly", d("2026-11-30"), d("2026-12-02")));
+        assert!(!fund_rebalances("never", d("2026-01-01"), d("2027-01-01")));
+    }
 
     fn d(s: &str) -> NaiveDate {
         NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()

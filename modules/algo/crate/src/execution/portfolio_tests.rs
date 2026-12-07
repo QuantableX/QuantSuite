@@ -24,7 +24,7 @@ const FEE: f64 = 0.001;
 
 /// A spot venue in memory: real book walks and balances, per-pair partial
 /// fills and refusals, a lost answer, and a kill switch thrown mid-run.
-struct MockSpot<'a> {
+pub(super) struct MockSpot<'a> {
     books: HashMap<String, OrderBook>,
     instruments: Vec<Instrument>,
     balances: Mutex<HashMap<String, f64>>,
@@ -43,7 +43,7 @@ struct MockSpot<'a> {
 }
 
 impl<'a> MockSpot<'a> {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let mut v = MockSpot {
             books: HashMap::new(),
             instruments: Vec::new(),
@@ -65,7 +65,7 @@ impl<'a> MockSpot<'a> {
         v
     }
 
-    fn fund(&self, asset: &str, qty: f64) {
+    pub(super) fn fund(&self, asset: &str, qty: f64) {
         *self.balances.lock().unwrap().entry(asset.into()).or_default() += qty;
     }
 
@@ -74,7 +74,7 @@ impl<'a> MockSpot<'a> {
     }
 
     /// The legs as sent: "buy BTCUSDT".
-    fn sent(&self) -> Vec<String> {
+    pub(super) fn sent(&self) -> Vec<String> {
         self.placed.lock().unwrap().iter().map(|(_, side, sym)| format!("{} {sym}", if *side == Side::Buy { "buy" } else { "sell" })).collect()
     }
 }
@@ -181,13 +181,13 @@ impl ExecutionVenue for MockSpot<'_> {
     }
 }
 
-fn db() -> Mutex<Connection> {
+pub(super) fn db() -> Mutex<Connection> {
     let conn = Connection::open_in_memory().unwrap();
     crate::db::init_db(&conn).unwrap();
     Mutex::new(conn)
 }
 
-fn refs() -> BTreeMap<String, f64> {
+pub(super) fn refs() -> BTreeMap<String, f64> {
     [("BTC", 100_000.0), ("ETH", 4_000.0), ("SOL", 200.0), ("USDT", 1.0)].into_iter().map(|(a, p)| (a.into(), p)).collect()
 }
 
