@@ -1863,7 +1863,7 @@
       "module": "algo",
       "name": "run_manual_backtest",
       "command": "plugin:systems|run_backtest",
-      "description": "Run a rotation backtest for a saved system (systemId from list_systems). Without config it runs the system's saved run config, i.e. its configured range; pass config only to try a changed one. Takes minutes on long ranges: the call waits up to 30 minutes for the result. Places no orders.",
+      "description": "Run a rotation backtest for a saved system (systemId from list_systems). Without config it runs the system's saved run config, i.e. its configured range; pass config only to try a changed one. Takes minutes on long ranges: the call waits up to 30 minutes. Returns a summary (every metric, holdings, sampled equity, last trades); full=true returns every series. Places no orders.",
       "sideEffects": "compute",
       "inputSchema": {
         "type": "object",
@@ -1875,6 +1875,10 @@
           "config": {
             "type": "object",
             "description": "Optional: a run config to try instead of the saved one (same shape as the system's saved config). Omit to use the saved config."
+          },
+          "full": {
+            "type": "boolean",
+            "description": "Return every daily series (several MB) instead of the summary of metrics, holdings and last trades. Rarely needed."
           }
         },
         "required": [
@@ -1901,6 +1905,10 @@
           "config": {
             "type": "object",
             "description": "Optional: a run config to try instead of the saved one (same shape as the system's saved config). Omit to use the saved config."
+          },
+          "full": {
+            "type": "boolean",
+            "description": "Return every daily series (several MB) instead of the summary of metrics, holdings and last trades. Rarely needed."
           }
         },
         "required": [
@@ -1935,6 +1943,10 @@
           "live": {
             "type": "boolean",
             "description": "Run through today and hold money from the fund's live start. Default false."
+          },
+          "full": {
+            "type": "boolean",
+            "description": "Return every daily series (several MB) instead of the summary of metrics, holdings and last trades. Rarely needed."
           }
         },
         "required": [

@@ -61,15 +61,15 @@ export function useEngine() {
     pairMarkets: (exchange: string) => runExclusive(() =>
       invoke<{ exchange: string; exchanges: string[]; pairs: string[] }>('plugin:systems|pair_markets', { exchange })),
     liveEval: (systemId: string, config: RunConfig) =>
-      invoke<LiveResult>('plugin:systems|live_eval', { systemId, config }),
+      invoke<LiveResult>('plugin:systems|live_eval', { systemId, config, full: true }),
     runBacktest: (systemId: string, config: RunConfig) =>
-      invoke<BacktestResult>('plugin:systems|run_backtest', { systemId, config }),
+      invoke<BacktestResult>('plugin:systems|run_backtest', { systemId, config, full: true }),
 
     // Funds
     listFunds: () => invoke<Fund[]>('plugin:systems|list_funds'),
     saveFund: (fund: Fund) => invoke<Fund>('plugin:systems|save_fund', { fund }),
     deleteFund: (fundId: string) => invoke<void>('plugin:systems|delete_fund', { fundId }),
-    runFund: (fundId: string, live: boolean) => invoke<FundResult>('plugin:systems|run_fund', { fundId, live }),
+    runFund: (fundId: string, live: boolean) => invoke<FundResult>('plugin:systems|run_fund', { fundId, live, full: true }),
 
     // Cache
     cacheStats: () => invoke<CacheStats>('plugin:systems|cache_stats'),
