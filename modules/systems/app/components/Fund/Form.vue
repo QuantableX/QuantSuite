@@ -33,6 +33,24 @@ const listed = computed(() => {
 const method = computed(() => FUND_METHODS.find(m => m.id === form.value.method))
 const fixedTotal = computed(() => known.value.reduce((sum, id) => sum + (Number(form.value.fixedPct[id]) || 0), 0))
 const equalShare = computed(() => known.value.length ? form.value.amount / known.value.length : 0)
+/** The hint under the fields, as whole sentences in one string: separate template blocks lost the space between them. */
+const hint = computed(() => {
+  const f = form.value
+  const count = known.value.length
+  const monthly = Number(f.monthlyDeposit) > 0 ? Number(f.monthlyDeposit) : 0
+  if (f.method === 'equal' && count) {
+    const deposit = monthly ? `, plus ${money(monthly / count)} each on the 1st of every month` : ''
+    return `The same share for every system: ${money(equalShare.value)} each${deposit}.`
+  }
+  const parts = [method.value?.hint ?? '']
+  if (f.method === 'fixed') parts.push(`${fixedTotal.value}% assigned.`)
+  if (usesPerformance(f.method)) parts.push('Until a full lookback exists the split is Equal. A system that lost money over the lookback gets nothing, except under Inverse volatility.')
+  if (monthly) {
+    const split = f.method === 'fixed' ? 'split by the same shares' : f.method === 'equal' ? 'split equally' : 'split by that day\'s shares'
+    parts.push(`Plus ${money(monthly)} on the 1st of every month, ${split}.`)
+  }
+  return parts.filter(Boolean).join(' ')
+})
 
 function toggle(id: string, on: boolean) {
   form.value.members = on ? [...known.value, id] : known.value.filter(m => m !== id)
@@ -72,13 +90,7 @@ async function save() {
         <select v-model.number="form.kellyFraction" class="select" :disabled="busy"><option v-for="k in KELLY_FRACTIONS" :key="k.value" :value="k.value">{{ k.label }}</option></select>
       </label>
       <label><span class="label">Live start</span><input v-model="form.liveStartDate" class="input" type="date" :disabled="busy" /></label>
-      <p class="qs-fund-form__hint">
-        {{ method?.hint }}
-        <template v-if="form.method === 'equal' && known.length">{{ money(equalShare) }} per system.</template>
-        <template v-if="form.method === 'fixed'">{{ fixedTotal }}% assigned.</template>
-        <template v-if="form.monthlyDeposit > 0">{{ money(form.monthlyDeposit) }} more on the 1st of every month, split like the method splits that day.</template>
-        <template v-if="usesPerformance(form.method)">Until a full lookback exists the split is Equal. A system that lost money over the lookback gets nothing, except under Inverse volatility.</template>
-      </p>
+      <p class="qs-fund-form__hint">{{ hint }}</p>
     </section>
 
     <section class="card qs-fund-form__systems">
