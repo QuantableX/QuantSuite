@@ -31,8 +31,8 @@ const views: { id: EngineView; label: string }[] = [
   { id: 'backtest', label: 'Backtest' },
   { id: 'execution', label: 'Execution' },
 ]
-// A fund places no orders, so it has no Execution page.
-const menuViews = computed(() => onFund.value ? views.filter(v => v.id !== 'execution') : views)
+// Funds trade too (card f338e314): the same four views.
+const menuViews = computed(() => views)
 const activeViewLabel = computed(() => views.find(v => v.id === view.value)?.label ?? 'View')
 
 function selectView(id: EngineView) {

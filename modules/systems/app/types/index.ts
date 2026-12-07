@@ -307,7 +307,7 @@ export interface BacktestResult extends MarketContext {
 export type FundMethod = 'equal' | 'fixed' | 'profit' | 'sharpe' | 'sortino' | 'return_drawdown' | 'inverse_volatility' | 'kelly' | 'combined'
 export type FundRebalance = 'never' | 'weekly' | 'monthly' | 'quarterly'
 
-/** One amount split across several Manual systems. Plans and evaluates; it places no orders. */
+/** One amount split across several Manual systems: a portfolio of systems, which can trade them (Execution, `fund:<id>`). */
 export interface Fund {
   id: string
   name: string
