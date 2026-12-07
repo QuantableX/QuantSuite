@@ -13,6 +13,7 @@
 //! metrics) lives in the reused `rotation_lab` Python package. Rust just
 //! manages the process and routes requests/notifications.
 
+mod agent_summary;
 mod funds;
 mod screenshot;
 
@@ -974,16 +975,19 @@ const QUICK_TIMEOUT: Duration = Duration::from_secs(120);
 async fn live_eval(
     system_id: String,
     config: Option<Value>,
+    full: Option<bool>,
     engine: State<'_, EngineManager>,
     store: State<'_, Store>,
 ) -> Result<Value, String> {
     let mgr = engine.inner().clone();
     let config = with_restriction(&system_id, config_or_saved(&store, &system_id, config)?);
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         mgr.request("live", json!({ "config": config }), LIVE_TIMEOUT)
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    // An agent gets the summary unless it asks for `full`; the UI always does.
+    Ok(agent_summary::for_caller(result, full))
 }
 
 #[tauri::command]
@@ -998,6 +1002,7 @@ async fn pair_markets(exchange: String, engine: State<'_, EngineManager>) -> Res
 async fn run_backtest(
     system_id: String,
     config: Option<Value>,
+    full: Option<bool>,
     engine: State<'_, EngineManager>,
     store: State<'_, Store>,
     app: AppHandle,
@@ -1010,7 +1015,8 @@ async fn run_backtest(
     .await
     .map_err(|e| e.to_string())??;
     let _ = app.emit("backtest:complete", json!({ "systemId": system_id }));
-    Ok(result)
+    // An agent gets the summary unless it asks for `full`; the UI always does.
+    Ok(agent_summary::for_caller(result, full))
 }
 
 #[tauri::command]

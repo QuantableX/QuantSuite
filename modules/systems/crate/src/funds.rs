@@ -157,6 +157,7 @@ fn run_params(fund: &Value, data: &crate::PersistedStore, live: bool) -> Value {
 pub(crate) async fn run_fund(
     fund_id: String,
     live: Option<bool>,
+    full: Option<bool>,
     store: State<'_, Store>,
     engine: State<'_, EngineManager>,
 ) -> Result<Value, String> {
@@ -170,9 +171,11 @@ pub(crate) async fn run_fund(
         run_params(fund, &data, live.unwrap_or(false))
     };
     let mgr = engine.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || mgr.request("fund", params, FUND_TIMEOUT))
+    let result = tauri::async_runtime::spawn_blocking(move || mgr.request("fund", params, FUND_TIMEOUT))
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())??;
+    // An agent gets the summary unless it asks for `full`; the UI always does.
+    Ok(crate::agent_summary::for_caller(result, full))
 }
 
 #[cfg(test)]
