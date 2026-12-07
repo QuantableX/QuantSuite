@@ -15,7 +15,7 @@ const REBALANCES: [&str; 4] = ["never", "weekly", "monthly", "quarterly"];
 const LOOKBACKS: [i64; 4] = [30, 90, 180, 365];
 const KELLY_FRACTIONS: [f64; 3] = [0.25, 0.5, 1.0];
 /// One backtest per member at most; a member whose settings did not change answers from the engine's memory.
-const FUND_TIMEOUT: Duration = Duration::from_secs(4 * 3600);
+pub(crate) const FUND_TIMEOUT: Duration = Duration::from_secs(4 * 3600);
 
 fn text_of<'a>(fund: &'a Value, key: &str) -> Option<&'a str> {
     fund.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
@@ -157,7 +157,7 @@ pub(crate) fn delete_fund(fund_id: String, store: State<'_, Store>) -> Result<()
 }
 
 /// What the engine needs for one run: each member's name and settings, and the systems deleted since.
-fn run_params(fund: &Value, data: &crate::PersistedStore, live: bool) -> Value {
+pub(crate) fn run_params(fund: &Value, data: &crate::PersistedStore, live: bool) -> Value {
     let mut members = Vec::new();
     let mut removed = Vec::new();
     for id in fund.get("members").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {

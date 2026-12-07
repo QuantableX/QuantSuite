@@ -1573,6 +1573,48 @@ pub mod signals {
         engine.inner().clone().request("live", json!({ "config": config }), LIVE_TIMEOUT)
     }
 
+    /// A saved fund, as the store keeps it.
+    pub fn fund(app: &AppHandle<Wry>, fund_id: &str) -> Result<Value, String> {
+        let store = app.try_state::<Store>().ok_or("QuantSystems is not loaded")?;
+        let data = store.data.lock().map_err(|e| format!("Lock funds: {e}"))?;
+        data.funds
+            .iter()
+            .find(|f| f.get("id").and_then(Value::as_str) == Some(fund_id))
+            .cloned()
+            .ok_or_else(|| format!("Unknown fund {fund_id}."))
+    }
+
+    /// `(id, name, members)` of every saved fund.
+    pub fn funds(app: &AppHandle<Wry>) -> Vec<(String, String, Vec<String>)> {
+        let Some(store) = app.try_state::<Store>() else { return Vec::new() };
+        let Ok(data) = store.data.lock() else { return Vec::new() };
+        data.funds
+            .iter()
+            .map(|f| {
+                let text = |k: &str| f.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+                let members = f.get("members").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
+                (text("id"), text("name"), members)
+            })
+            .collect()
+    }
+
+    /// The fund's live evaluation through today: its members' curves and the
+    /// method's split at the last close (`fund.members[].targetShare`). Blocking.
+    pub fn fund_live(app: &AppHandle<Wry>, fund_id: &str) -> Result<Value, String> {
+        let params = {
+            let store = app.try_state::<Store>().ok_or("QuantSystems is not loaded")?;
+            let data = store.data.lock().map_err(|e| format!("Lock funds: {e}"))?;
+            let fund = data
+                .funds
+                .iter()
+                .find(|f| f.get("id").and_then(Value::as_str) == Some(fund_id))
+                .ok_or_else(|| format!("Unknown fund {fund_id}."))?;
+            crate::funds::run_params(fund, &data, true)
+        };
+        let engine = app.try_state::<EngineManager>().ok_or("QuantSystems is not loaded")?;
+        engine.inner().clone().request("fund", params, crate::funds::FUND_TIMEOUT)
+    }
+
     /// The ranked universe of `config` on a day (`YYYY-MM-DD`). Blocking.
     pub fn universe(app: &AppHandle<Wry>, on_date: &str, config: Value) -> Result<Value, String> {
         let engine = app.try_state::<EngineManager>().ok_or("QuantSystems is not loaded")?;

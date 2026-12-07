@@ -64,7 +64,7 @@ onActivated(refresh)
       </div>
       <p v-if="verdictError" class="qs-fund-side__note" role="alert">Verdicts could not be read: {{ verdictError }}</p>
     </section>
-    <p class="qs-fund-side__note">A fund plans and evaluates. It places no orders.</p>
+    <p class="qs-fund-side__note">A fund is a portfolio of systems. Under Execution it trades them on one account, each system with its own slice.</p>
   </div>
 </template>
 

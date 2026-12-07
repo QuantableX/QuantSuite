@@ -20,7 +20,7 @@ function cancel() {
   <div class="qs-fund-new">
     <header class="qs-fund-new__head">
       <h1>New fund</h1>
-      <p>One amount, split across several systems. A fund plans and evaluates; it places no orders.</p>
+      <p>One amount, split across several systems: a portfolio of systems that can also trade them on one account (Execution).</p>
     </header>
     <SystemsFundForm :key="formKey" @saved="fund => saved(fund.id)" @cancel="cancel" />
   </div>

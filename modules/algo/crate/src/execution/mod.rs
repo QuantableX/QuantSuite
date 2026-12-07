@@ -12,6 +12,7 @@
 //! - [`store`]: run records, orders, holdings, kill switch, journal rows.
 //! - [`engine`]: the run itself.
 
+pub mod fund;
 pub mod cex;
 pub mod engine;
 pub mod guards;
@@ -26,6 +27,8 @@ mod perp_tests;
 
 #[cfg(test)]
 mod portfolio_tests;
+#[cfg(test)]
+mod fund_tests;
 
 #[cfg(test)]
 mod tests {
