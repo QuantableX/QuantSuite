@@ -11,10 +11,13 @@
 //!
 //! The heavy quantitative work (universe reconstruction, OHLCV, backtests,
 //! metrics) lives in the reused `rotation_lab` Python package. Rust just
-//! manages the process and routes requests/notifications.
+//! manages the process and routes requests/notifications. Methods that may
+//! use the GPU (backtest, live, fund) run in a short-lived engine process of
+//! their own instead, so no CUDA memory outlives the job ([`gpu_job`]).
 
 mod agent_summary;
 mod funds;
+mod gpu_job;
 mod screenshot;
 
 use chrono::{Datelike, Duration as ChronoDuration, Utc};
@@ -387,6 +390,8 @@ struct EngineInner {
     /// under and exits when it no longer matches, so a stop/start cycle never
     /// leaves two watchdogs racing over the same engine.
     generation: AtomicU64,
+    /// GPU methods, each in its own engine process (`gpu_job`).
+    gpu: gpu_job::GpuJobs,
 }
 
 #[derive(Clone)]
@@ -411,6 +416,7 @@ impl EngineManager {
             proc: Mutex::new(None),
             last_used: Mutex::new(Instant::now()),
             generation: AtomicU64::new(0),
+            gpu: gpu_job::GpuJobs::new(),
         }))
     }
 
@@ -458,19 +464,8 @@ impl EngineManager {
         }
 
         let python = self.python();
-        // `command()` also hides the console window: the release binary is a
-        // GUI-subsystem process with no console, so a console child would
-        // otherwise get a brand-new visible window for the engine's whole
-        // lifetime (dev builds keep a console the child inherits).
-        let mut cmd = python.command();
-        cmd.arg("-m")
-            .arg("rotation_lab")
-            .current_dir(&self.0.engine_dir)
-            .env("ROTATION_LAB_CACHE", &self.0.cache_path)
-            .env("QUANTSUITE_HOME", qs_core::paths::root())
-            .env("QUANTSCRIPT_INDICATORS_DIR", qs_core::paths::indicators_dir())
-            .env("PYTHONUNBUFFERED", "1")
-            .stdin(Stdio::piped())
+        let mut cmd = engine_command(&python, &self.0.engine_dir, &self.0.cache_path);
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -579,7 +574,10 @@ impl EngineManager {
         }
     }
 
+    /// Stop engine: the shared engine and a running GPU job alike, and fail
+    /// every request still waiting for either.
     fn stop(&self) -> Result<EngineStatus, String> {
+        self.0.gpu.stop();
         self.stop_generation(None)
     }
 
@@ -611,7 +609,19 @@ impl EngineManager {
     }
 
     /// Send a request and block (on a worker thread) until the matching response.
+    ///
+    /// GPU methods never reach the shared engine: each runs in a fresh engine
+    /// process that has exited before this returns, so its CUDA memory goes
+    /// with it. Routed here, not at the call sites, so no caller can bring
+    /// CUDA back into the long-lived process.
     fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        if gpu_job::is_gpu_method(method) {
+            let app = self.0.app.clone();
+            let cmd = engine_command(&self.python(), &self.0.engine_dir, &self.0.cache_path);
+            return self.0.gpu.run(cmd, method, params, timeout, move |name, params| {
+                emit_notification(&app, name, params);
+            });
+        }
         self.ensure_started()?;
         self.touch();
         let id = self.0.next_id.fetch_add(1, Ordering::SeqCst);
@@ -695,16 +705,10 @@ fn reader_loop(inner: Arc<EngineInner>, stdout: std::process::ChildStdout, gener
                 *t = Instant::now();
             }
             let params = value.get("params").cloned().unwrap_or(Value::Null);
-            match method {
-                "progress" => {
-                    let _ = inner.app.emit("eval:progress", params);
-                }
-                "ready" => {
-                    let _ = inner.app.emit("engine:status", json!({ "status": "running" }));
-                }
-                other => {
-                    let _ = inner.app.emit(&format!("engine:{other}"), params);
-                }
+            if method == "ready" {
+                let _ = inner.app.emit("engine:status", json!({ "status": "running" }));
+            } else {
+                emit_notification(&inner.app, method, params);
             }
         }
     }
@@ -729,6 +733,34 @@ fn reader_loop(inner: Arc<EngineInner>, stdout: std::process::ChildStdout, gener
     }
     qs_core::processes::mark_stopped(&inner.app, ENGINE_PROCESS_ID);
     let _ = inner.app.emit("engine:status", json!({ "status": "stopped" }));
+}
+
+/// `python -m rotation_lab` with the engine's directory and environment: the
+/// shared engine and every GPU job start the same way. `command()` also hides
+/// the console window: the release binary is a GUI-subsystem process with no
+/// console, so a console child would otherwise get a brand-new visible window
+/// for its whole lifetime (dev builds keep a console the child inherits).
+fn engine_command(python: &PythonCommand, engine_dir: &Path, cache_path: &Path) -> Command {
+    let mut cmd = python.command();
+    cmd.arg("-m")
+        .arg("rotation_lab")
+        .current_dir(engine_dir)
+        .env("ROTATION_LAB_CACHE", cache_path)
+        .env("QUANTSUITE_HOME", qs_core::paths::root())
+        .env("QUANTSCRIPT_INDICATORS_DIR", qs_core::paths::indicators_dir())
+        .env("PYTHONUNBUFFERED", "1");
+    cmd
+}
+
+/// An engine notification as a Tauri event, from the shared engine and from
+/// GPU jobs alike: `progress` → `eval:progress`, anything else →
+/// `engine:<method>`. `ready` is each caller's own business.
+fn emit_notification(app: &AppHandle, method: &str, params: Value) {
+    if method == "progress" {
+        let _ = app.emit("eval:progress", params);
+    } else {
+        let _ = app.emit(&format!("engine:{method}"), params);
+    }
 }
 
 // ─── Engine path resolution ─────────────────────────────────────────────────
