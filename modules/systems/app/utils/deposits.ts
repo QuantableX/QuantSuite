@@ -23,25 +23,46 @@ export function planOf(config: { startAmount?: number; monthlyDeposit?: number }
   }
 }
 
+/** The money on every bar: with the plan's deposits, without any (the start amount only), and what was put in. */
+export interface MoneyPoint {
+  time: string | number
+  value: number
+  putIn: number
+  without: number
+}
+
 /**
- * What a curve made of the plan's money. Each deposit grows with the curve from the bar it arrives on, minus what
- * its entry fill cost (`keep`, from the engine: what the run held then); the % metrics stay the curve's own.
+ * The plan's money along a curve. Each deposit grows with the curve from the bar it arrives on, minus what its
+ * entry fill cost (`keep`, from the engine: what the run held then); the % metrics stay the curve's own.
  * Null when there is no curve, or when deposits are planned but the engine sent no month starts (an older engine,
  * or a benchmark that has none).
  */
-export function moneyOf(curve: EquityPoint[], starts: MonthStart[] | undefined, plan: MoneyPlan): Money | null {
+export function moneySeries(curve: EquityPoint[], starts: MonthStart[] | undefined, plan: MoneyPlan): MoneyPoint[] | null {
   const first = curve[0]?.value
-  const last = curve.at(-1)?.value
-  if (first == null || last == null || !(first > 0)) return null
+  if (first == null || !(first > 0)) return null
   const deposits = plan.monthly > 0 ? starts : []
   if (!deposits) return null
-  const at = new Map(curve.map(point => [point.time, point.value]))
-  let value = plan.start * last / first
-  for (const start of deposits) {
-    const then = at.get(start.time)
-    const kept = plan.monthly * start.keep
-    // A curve at zero holds nothing more to grow with: the money stays as it came.
-    value += then != null && then > 0 ? kept * last / then : kept
+  const keep = new Map(deposits.map(start => [start.time, start.keep]))
+  const out: MoneyPoint[] = []
+  let value = plan.start
+  let putIn = plan.start
+  let previous = first
+  for (const point of curve) {
+    // A curve at zero holds nothing more to grow with: the money stays as it is.
+    if (out.length && previous > 0) value *= point.value / previous
+    const kept = keep.get(point.time)
+    if (kept != null && out.length) {
+      value += plan.monthly * kept
+      putIn += plan.monthly
+    }
+    out.push({ time: point.time, value, putIn, without: plan.start * point.value / first })
+    previous = point.value
   }
-  return { putIn: plan.start + plan.monthly * deposits.length, value }
+  return out
+}
+
+/** The money at the curve's end: the last point of `moneySeries`. */
+export function moneyOf(curve: EquityPoint[], starts: MonthStart[] | undefined, plan: MoneyPlan): Money | null {
+  const last = moneySeries(curve, starts, plan)?.at(-1)
+  return last ? { putIn: last.putIn, value: last.value } : null
 }

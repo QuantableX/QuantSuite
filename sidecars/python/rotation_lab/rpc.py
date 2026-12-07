@@ -777,12 +777,13 @@ METHOD_LABELS = {
 }
 #: Member equity by its exact settings: choosing another method, lookback or cap
 #: reruns nothing, and a member whose settings changed runs again.
-_MEMBER_CURVES: dict[str, pd.Series] = {}
+_MEMBER_CURVES: dict[str, tuple[pd.Series, pd.Series]] = {}
 #: A system's own money settings: they change no curve.
 _MONEY_KEYS = ("startAmount", "monthlyDeposit")
 
 
-def _member_curve(raw: dict[str, Any], label: str, progress) -> pd.Series:
+def _member_curve(raw: dict[str, Any], label: str, progress) -> tuple[pd.Series, pd.Series]:
+    """A member's equity and what it held at each daily close (funds.daily_holdings), by its exact settings."""
     curve_raw = {k: v for k, v in raw.items() if k not in _MONEY_KEYS}
     key = json.dumps({"version": __version__, "config": curve_raw}, sort_keys=True, default=str)
     cached = _MEMBER_CURVES.get(key)
@@ -797,8 +798,9 @@ def _member_curve(raw: dict[str, Any], label: str, progress) -> pd.Series:
     curve = result.equity_strategy
     if curve is None or curve.empty:
         raise ValueError(f"{label} has no equity curve in its window: " + "; ".join(result.notes[-2:]))
-    _MEMBER_CURVES[key] = curve
-    return curve
+    holdings = funds.daily_holdings(result.held_asset, result.held_weights, _cash_symbol(cfg))
+    _MEMBER_CURVES[key] = (curve, holdings)
+    return curve, holdings
 
 
 def _fund_rule(raw: dict[str, Any], fee_rate: float, method: str | None = None) -> funds.FundRule:
@@ -843,6 +845,12 @@ def _method_fund(params: dict[str, Any], *, progress_callback=None) -> dict[str,
         raise ValueError("A monthly deposit cannot be below 0.")
     live = bool(params.get("live"))
     today = dt.date.today()
+    # The backtest's own window. Without one (a fund saved before it existed) the members keep their own windows.
+    window: tuple[dt.date, dt.date] | None = None
+    if not live and params.get("startDate"):
+        window = (dt.date.fromisoformat(str(params["startDate"])), dt.date.fromisoformat(str(params.get("endDate") or today.isoformat())))
+        if window[1] <= window[0]:
+            raise ValueError("The backtest end must be after its start.")
     step = 0.9 / len(members)
 
     def progress(index: int):
@@ -856,6 +864,7 @@ def _method_fund(params: dict[str, Any], *, progress_callback=None) -> dict[str,
         return report
 
     curves: dict[str, pd.Series] = {}
+    holdings: dict[str, pd.Series] = {}
     names: dict[str, str] = {}
     fees: list[float] = []
     for i, member in enumerate(members):
@@ -863,8 +872,12 @@ def _method_fund(params: dict[str, Any], *, progress_callback=None) -> dict[str,
         raw = dict(member.get("config") or {})
         if live:
             raw["endDate"] = today.isoformat()
+        elif window:
+            # A year before the start feeds every method's lookback; the fund holds money from the start on.
+            raw["startDate"] = (window[0] - dt.timedelta(days=max(funds.LOOKBACKS))).isoformat()
+            raw["endDate"] = window[1].isoformat()
         names[member_id] = name
-        curves[member_id] = _member_curve(raw, name, progress(i))
+        curves[member_id], holdings[member_id] = _member_curve(raw, name, progress(i))
         cfg = _build_config(raw)
         fees.append(float(cfg.fee_rate) + float(cfg.slippage_rate))
     frame, limited_by = funds.aligned_curves(curves)
@@ -873,10 +886,17 @@ def _method_fund(params: dict[str, Any], *, progress_callback=None) -> dict[str,
     fee_rate = sum(fees) / len(fees)
     chosen = str(rule_raw.get("method", "equal"))
     start = None
+    late_start = None
     if live:
         start = pd.Timestamp(str(params.get("liveStartDate") or today.isoformat()))
         if start > frame.index[-1]:
             start = frame.index[-1]
+    elif window:
+        start = pd.Timestamp(window[0])
+        if start > frame.index[-1]:
+            raise ValueError("The systems have no days in common inside the backtest window.")
+        if start < frame.index[0]:
+            late_start, start = frame.index[0].date(), frame.index[0]
 
     # The chosen method first, Equal always beside it, the rest for comparison.
     methods = [chosen] + [m for m in funds.METHODS if m != chosen and (m != "fixed" or rule_raw.get("fixedPct"))]
@@ -886,6 +906,24 @@ def _method_fund(params: dict[str, Any], *, progress_callback=None) -> dict[str,
     rule = _fund_rule(rule_raw, fee_rate)
     value = amount * float(main.value.iloc[-1]) if len(main.value) else amount
     put_in = amount * float(main.put_in.iloc[-1]) if len(main.put_in) else amount
+    # The same fund without any deposit, for the money chart's comparison.
+    plain = funds.run_fund(frame, _fund_rule(rule_raw, fee_rate, chosen), start) if deposit else main
+    money_curve = [
+        {"time": _chart_time(day, False), "value": amount * float(v), "putIn": amount * float(p), "without": amount * float(w)}
+        for day, v, p, w in zip(main.value.index, main.value.to_numpy(), main.put_in.to_numpy(), plain.value.to_numpy())
+    ]
+    last_close = main.member_values.index[-1]
+    now = funds.positions_on(main, holdings, last_close)
+    now_total = sum(v for v, _ in now.values())
+    positions = [
+        {"symbol": symbol, "value": amount * v, "share": v / now_total if now_total > 0 else 0.0,
+         "heldBy": [names[m] for m in members_of]}
+        for symbol, (v, members_of) in sorted(now.items(), key=lambda item: -item[1][0])
+    ]
+    history = [
+        {"from": row["from"].date().isoformat(), "to": row["to"].date().isoformat(), "shares": row["shares"]}
+        for row in funds.positions_history(main, holdings)
+    ]
     held = {k: value * main.final_weights.get(k, 0.0) for k in frame.columns}
     target = funds.split_dollars(main.target_weights, value)
     last_day = frame.index[-1].date()
@@ -896,6 +934,9 @@ def _method_fund(params: dict[str, Any], *, progress_callback=None) -> dict[str,
     ]
     if limited_by:
         notes.append(f"{names[limited_by]} starts last and limits the common window.")
+    if late_start:
+        notes.append(f"The systems have days in common from {late_start.isoformat()} only: the fund starts there, "
+                     "with an Equal split until a full lookback exists.")
     removed = len(params.get("removed") or [])
     if removed:
         notes.append(f"{removed} deleted {'system is' if removed == 1 else 'systems are'} no longer part of this fund.")
@@ -924,7 +965,7 @@ def _method_fund(params: dict[str, Any], *, progress_callback=None) -> dict[str,
         "coins": [],
         "fund": {
             "method": chosen,
-            "windowStart": frame.index[0].date().isoformat(),
+            "windowStart": main.equity.index[0].date().isoformat(),
             "windowEnd": last_day.isoformat(),
             "limitedBy": names.get(limited_by) if limited_by else None,
             "live": live,
@@ -932,6 +973,9 @@ def _method_fund(params: dict[str, Any], *, progress_callback=None) -> dict[str,
             "amount": amount,
             "monthlyDeposit": monthly,
             "putIn": put_in,
+            "moneyCurve": money_curve,
+            "positions": positions,
+            "positionsHistory": history,
             "value": value,
             "cash": value - sum(held.values()),
             "cost": amount * main.cost,

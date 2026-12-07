@@ -286,6 +286,103 @@ class MonthStartsOfASystem(unittest.TestCase):
         self.assertEqual([share("a"), share("b"), share("c"), share("missing")], [0.0, 1.0, 1.0, 0.0])
 
 
+class MembersAndPositions(unittest.TestCase):
+    """What each member holds inside the fund: its money every day, its coins, and the fund's positions from both."""
+
+    def test_member_money_and_cash_add_up_to_the_fund_every_day(self):
+        for rule in (f.FundRule(method="equal", rebalance="monthly", fee_rate=0.002),
+                     f.FundRule(method="fixed", rebalance="never", fixed_pct={"m0": 50, "m1": 20}),
+                     f.FundRule(method="sharpe", lookback_days=30, rebalance="weekly", fee_rate=0.001)):
+            run = f.run_fund(curves(days=200), rule, deposit=0.1)
+            total = run.member_values.sum(axis=1) + run.cash
+            np.testing.assert_allclose(total.to_numpy(), run.value.to_numpy(), rtol=1e-12, err_msg=rule.method)
+
+    def test_daily_holdings_read_the_last_bar_of_each_day_and_cash_when_nothing_is_held(self):
+        index = pd.date_range("2025-01-01 00:00", periods=8, freq="6h", tz="UTC")
+        held = pd.Series([None, "BTC", "BTC", "ETH", "ETH", "USD", float("nan"), "SOL"], index=index, dtype=object)
+        days = f.daily_holdings(held, None, "USD")
+        self.assertEqual(list(days.index), [pd.Timestamp("2025-01-01"), pd.Timestamp("2025-01-02")])
+        self.assertEqual(days.iloc[0], {"ETH": 1.0})
+        self.assertEqual(days.iloc[1], {"SOL": 1.0})
+        weights = pd.Series([None, {"BTC": 0.6, "USD": 0.4}], index=pd.date_range("2025-01-01", periods=2, freq="D"))
+        mixes = f.daily_holdings(pd.Series(["x", "y"], index=weights.index), weights, "USD")
+        self.assertEqual(mixes.tolist(), [{"USD": 1.0}, {"BTC": 0.6, "USD": 0.4}])
+
+    def test_positions_combine_the_members_and_keep_the_funds_own_cash(self):
+        frame = curves(days=40, drifts=(0.002, 0.001))
+        run = f.run_fund(frame, f.FundRule(method="fixed", rebalance="never", fixed_pct={"m0": 50, "m1": 30}))
+        day = frame.index[-1]
+        holdings = {"m0": pd.Series([{"SOL": 1.0}], index=[frame.index[0]]),
+                    "m1": pd.Series([{"SOL": 0.5, "ETH": 0.25}], index=[frame.index[0]])}
+        pos = f.positions_on(run, holdings, day)
+        m0, m1 = run.member_values.loc[day, "m0"], run.member_values.loc[day, "m1"]
+        self.assertAlmostEqual(pos["SOL"][0], m0 + 0.5 * m1, places=12)
+        self.assertEqual(pos["SOL"][1], ["m0", "m1"])
+        self.assertAlmostEqual(pos["ETH"][0], 0.25 * m1, places=12)
+        # m1's unweighted quarter and the fund's 20% cash are USD; everything adds up to the fund.
+        self.assertAlmostEqual(pos["USD"][0], 0.25 * m1 + 0.2, places=12)
+        self.assertAlmostEqual(sum(v for v, _ in pos.values()), run.value.loc[day], places=12)
+
+    def test_positions_history_starts_a_row_when_a_member_switches(self):
+        frame = curves(days=10, drifts=(0.002, 0.001))
+        run = f.run_fund(frame, f.FundRule(method="equal", rebalance="never"))
+        days = frame.index
+        holdings = {"m0": pd.Series([{"BTC": 1.0}, {"ETH": 1.0}], index=[days[0], days[4]]),
+                    "m1": pd.Series([{"USD": 1.0}], index=[days[0]])}
+        rows = f.positions_history(run, holdings)
+        self.assertEqual([(r["from"], r["to"]) for r in rows], [(days[4], days[9]), (days[0], days[3])])
+        self.assertEqual(set(rows[0]["shares"]), {"ETH", "USD"})
+        self.assertAlmostEqual(sum(rows[1]["shares"].values()), 1.0, places=12)
+
+
+class FundWindowThroughTheRpc(unittest.TestCase):
+    """The backtest window: members run a year earlier for the lookback; the fund holds money from the start."""
+
+    def run_fund_rpc(self, params):
+        from unittest.mock import patch
+        from rotation_lab import rpc
+        seen = []
+        index = pd.date_range("2023-01-01", "2025-06-30", freq="D")
+
+        def member(raw, label, progress):
+            seen.append(dict(raw))
+            lo = pd.Timestamp(raw.get("startDate", "2023-01-01"))
+            hi = pd.Timestamp(raw.get("endDate", "2025-06-30"))
+            days = index[(index >= lo) & (index <= hi)]
+            curve = pd.Series(np.cumprod(np.full(len(days), 1.001 if label == "A" else 1.0005)), index=days)
+            return curve, pd.Series([{"BTC" if label == "A" else "ETH": 1.0}], index=days[:1])
+
+        with patch.object(rpc, "_member_curve", side_effect=member):
+            out = rpc._method_fund({"members": [{"id": "a", "name": "A", "config": {}}, {"id": "b", "name": "B", "config": {}}],
+                                    "amount": 1000, "monthlyDeposit": 100, "rule": {"method": "equal", "rebalance": "monthly"},
+                                    **params})
+        return out, seen
+
+    def test_members_get_a_year_before_the_start_and_the_fund_starts_on_it(self):
+        out, seen = self.run_fund_rpc({"startDate": "2024-03-01", "endDate": "2025-02-28"})
+        self.assertEqual({r["startDate"] for r in seen}, {"2023-03-02"})
+        self.assertEqual({r["endDate"] for r in seen}, {"2025-02-28"})
+        fund = out["fund"]
+        self.assertEqual((fund["windowStart"], fund["windowEnd"]), ("2024-03-01", "2025-02-28"))
+        money = fund["moneyCurve"]
+        self.assertEqual((money[0]["time"], money[0]["value"], money[0]["putIn"]), ("2024-03-01", 1000.0, 1000.0))
+        self.assertAlmostEqual(money[-1]["putIn"], 1000 + 100 * 11, places=6)
+        self.assertLess(money[-1]["without"], money[-1]["value"])
+        self.assertEqual([p["symbol"] for p in fund["positions"]], ["BTC", "ETH"])
+        self.assertEqual(fund["positions"][0]["heldBy"], ["A"])
+        self.assertAlmostEqual(sum(p["value"] for p in fund["positions"]), fund["value"], places=6)
+        self.assertEqual(fund["positionsHistory"][0]["from"], "2024-03-01")
+
+    def test_a_fund_without_a_window_keeps_the_members_own(self):
+        out, seen = self.run_fund_rpc({})
+        self.assertTrue(all("startDate" not in r for r in seen))
+        self.assertEqual(out["fund"]["windowStart"], "2023-01-01")
+
+    def test_an_end_before_the_start_is_refused(self):
+        with self.assertRaises(ValueError):
+            self.run_fund_rpc({"startDate": "2024-03-01", "endDate": "2024-03-01"})
+
+
 class Robustness(unittest.TestCase):
     def test_every_lookback_and_window_is_compared_with_equal(self):
         frame = curves(days=2400, start="2020-01-01")

@@ -4,9 +4,10 @@ import type { BacktestResult, FundDetails } from '#systems/types'
 import { money, percent } from '#systems/utils/funds'
 
 const props = defineProps<{ result: BacktestResult & { fund: FundDetails } }>()
-type Tab = 'split' | 'rebalances' | 'correlation' | 'robustness'
-const tab = ref<Tab>('split')
+type Tab = 'positions' | 'split' | 'rebalances' | 'correlation' | 'robustness'
+const tab = ref<Tab>('positions')
 const tabs: { id: Tab; label: string }[] = [
+  { id: 'positions', label: 'Positions' },
   { id: 'split', label: 'Split' },
   { id: 'rebalances', label: 'Rebalances' },
   { id: 'correlation', label: 'Correlation' },
@@ -19,6 +20,10 @@ const mc = computed(() => robust.value.monteCarlo)
 const mixed = computed(() => [...robust.value.lookbacks, ...robust.value.windows].some(row => row.beatsEqual === false))
 const baseline = computed(() => fund.value.method === 'equal')
 
+/** "SOL 40% · ETH 35% · USD 25%", largest first as the engine sends them. */
+function shares(row: Record<string, number>) {
+  return Object.entries(row).map(([symbol, share]) => `${symbol} ${percent(share, 0)}`).join(' · ')
+}
 function signed(amount: number) {
   return `${amount > 0 ? '+' : ''}${money(amount)}`
 }
@@ -37,7 +42,35 @@ function heat(value: number | null) {
     </div>
 
     <div class="qs-fund-details__body" role="tabpanel">
-      <template v-if="tab === 'split'">
+      <template v-if="tab === 'positions'">
+        <p v-if="!fund.positions" class="qs-fund-details__note">Run again to see the positions: this result is from an older engine.</p>
+        <template v-else>
+          <table class="qs-fund-details__table">
+            <thead><tr><th>Coin</th><th class="num">Value</th><th class="num">Share</th><th>Held by</th></tr></thead>
+            <tbody>
+              <tr v-for="p in fund.positions" :key="p.symbol">
+                <td class="mono">{{ p.symbol }}</td>
+                <td class="num mono">{{ money(p.value) }}</td>
+                <td class="num mono">{{ percent(p.share) }}</td>
+                <td class="qs-fund-details__wrap">{{ p.heldBy.length ? p.heldBy.join(', ') : 'Fund cash' }}</td>
+              </tr>
+            </tbody>
+          </table>
+          <p class="qs-fund-details__note">At the close of {{ fund.windowEnd }}. History, newest first:</p>
+          <table class="qs-fund-details__table">
+            <thead><tr><th>From</th><th>Until</th><th>Positions</th></tr></thead>
+            <tbody>
+              <tr v-for="row in fund.positionsHistory ?? []" :key="row.from">
+                <td class="mono">{{ row.from }}</td>
+                <td class="mono">{{ row.to }}</td>
+                <td class="qs-fund-details__wrap mono">{{ shares(row.shares) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </template>
+      </template>
+
+      <template v-else-if="tab === 'split'">
         <table class="qs-fund-details__table">
           <thead><tr><th>System</th><th class="num">Held</th><th class="num">Split now</th><th class="num">Share</th></tr></thead>
           <tbody>
@@ -129,6 +162,7 @@ function heat(value: number | null) {
 .qs-fund-details__table td { padding: 4px 6px; border-top: 1px solid var(--qs-border); white-space: nowrap; }
 .qs-fund-details__table .num { text-align: right; font-variant-numeric: tabular-nums; }
 .qs-fund-details__name { max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
+.qs-fund-details__table td.qs-fund-details__wrap { white-space: normal; overflow-wrap: anywhere; }
 .qs-fund-details__facts { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--qs-text-secondary); }
 .qs-fund-details__facts b { font-weight: 500; color: var(--qs-text); }
 .qs-fund-details__facts b.qs-fund-details__up { color: var(--qs-success); }

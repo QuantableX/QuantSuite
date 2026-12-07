@@ -1,9 +1,18 @@
+<script lang="ts">
+/** The Performance/Money choice while the app runs: another page or a new result keeps it. */
+let rememberedView: 'performance' | 'money' | null = null
+</script>
+
 <script setup lang="ts">
+import { formatMoney } from '@quantsuite/core'
 import type { BacktestResult, EquityPoint } from '#systems/types'
 import type { MouseEventParams, Time } from 'lightweight-charts'
 import { toEquityLog, fromEquityLog } from '#systems/utils/equityScale'
+import type { MoneyPoint } from '#systems/utils/deposits'
 
-const props = defineProps<{ result: BacktestResult }>()
+/** `money`: the primary run's money with and without deposits (systems: utils/deposits, funds: the fund simulation).
+ *  With it the chart can switch between Performance (the curves' own multiples) and Money. */
+const props = defineProps<{ result: BacktestResult; money?: MoneyPoint[] | null }>()
 
 const container = ref<HTMLDivElement | null>(null)
 let chart: any = null
@@ -21,6 +30,24 @@ let followFit = true
 const logScale = ref(true)
 const autoLock = ref(true)
 
+const hasMoney = computed(() => !!props.money?.length)
+/** Deposits are planned when the money put in grows: then Money is where the chart opens. */
+const deposits = computed(() => {
+  const money = props.money
+  return !!money?.length && money.at(-1)!.putIn > money[0]!.putIn
+})
+const view = ref<'performance' | 'money'>(rememberedView ?? (deposits.value ? 'money' : 'performance'))
+const showMoney = computed(() => hasMoney.value && view.value === 'money')
+
+function setView(next: 'performance' | 'money') {
+  if (view.value === next) return
+  view.value = rememberedView = next
+  render()
+}
+
+const moneyFormat = (value: number, digits = 2) =>
+  formatMoney(value, 'USD', { minimumFractionDigits: digits, maximumFractionDigits: digits })
+
 interface SeriesDef {
   key: string
   label: string
@@ -28,6 +55,8 @@ interface SeriesDef {
   data: EquityPoint[]
   width: number
   visible: boolean
+  /** Drawn as steps: the money put in changes once a month. */
+  steps?: boolean
 }
 
 const legend = ref<{ key: string; label: string; color: string; visible: boolean }[]>([])
@@ -86,7 +115,22 @@ onClickOutside(seriesMenuRef, () => { seriesMenuOpen.value = false })
 // colours that stay apart from the orange/blue benchmarks and the grey B&H.
 const strategyColors = ['#e8e8ee', '#c084fc', '#4ade80', '#f472b6', '#facc15', '#2dd4bf', '#fb7185']
 
+function moneyDefs(money: MoneyPoint[]): SeriesDef[] {
+  const line = (pick: (point: MoneyPoint) => number) => money.map(point => ({ time: point.time, value: pick(point) }))
+  const defs: SeriesDef[] = [
+    { key: 'money:value', label: deposits.value ? 'With deposits' : 'Value', color: strategyColors[0]!, data: line(p => p.value), width: 2, visible: true },
+  ]
+  if (deposits.value) {
+    defs.push(
+      { key: 'money:without', label: 'Without deposits', color: '#c084fc', data: line(p => p.without), width: 1, visible: true },
+      { key: 'money:put-in', label: 'Put in', color: '#8a8a93', data: line(p => p.putIn), width: 1, visible: true, steps: true },
+    )
+  }
+  return defs
+}
+
 function buildDefs(): SeriesDef[] {
+  if (showMoney.value) return moneyDefs(props.money!)
   const defs: SeriesDef[] = []
   const runs = props.result.strategies ?? []
   runs.forEach((run, i) => {
@@ -192,6 +236,7 @@ async function render() {
     const series = chart.addLineSeries({
       color: def.color,
       lineWidth: def.width,
+      lineType: def.steps ? lc.LineType.WithSteps : lc.LineType.Simple,
       priceLineVisible: false,
       lastValueVisible: false,
       visible: def.visible,
@@ -230,12 +275,15 @@ function updateSeriesScale() {
   // coordinates with the normal tick builder and format back to real equity.
   // This changes only the chart's coordinates, never the result or metrics.
   clearHover()
+  const axis = (value: number) => (showMoney.value ? moneyFormat(value, 0) : value.toFixed(2))
   for (const def of buildDefs()) {
     const series = seriesMap.get(def.key)
     series.applyOptions({
       priceFormat: logScale.value
-        ? { type: 'custom', minMove: 0.01, formatter: (value: number) => fromEquityLog(value).toFixed(2) }
-        : { type: 'price', minMove: 0.01, precision: 2 },
+        ? { type: 'custom', minMove: 0.01, formatter: (value: number) => axis(fromEquityLog(value)) }
+        : showMoney.value
+          ? { type: 'custom', minMove: 0.01, formatter: axis }
+          : { type: 'price', minMove: 0.01, precision: 2 },
     })
     series.setData(logScale.value ? def.data.map(point => ({ ...point, value: toEquityLog(point.value) })) : def.data)
   }
@@ -285,7 +333,8 @@ function toggle(key: string) {
 }
 
 onMounted(render)
-watch(() => props.result, render)
+// A new result, or other money (a system's start amount or deposit changed in Settings), draws again.
+watch([() => props.result, () => props.money], render)
 onDeactivated(clearHover)
 
 onUnmounted(() => {
@@ -308,6 +357,10 @@ onUnmounted(() => {
     <div class="qs-chart__head">
       <div class="qs-chart__titlewrap">
         <h3 class="qs-chart__title">Equity Curves</h3>
+        <div v-if="hasMoney" class="qs-chart__controls" role="group" aria-label="Chart">
+          <button class="qs-chart__ctrl" :class="{ 'qs-chart__ctrl--on': !showMoney }" :aria-pressed="!showMoney" @click="setView('performance')">Performance</button>
+          <button class="qs-chart__ctrl" :class="{ 'qs-chart__ctrl--on': showMoney }" :aria-pressed="showMoney" @click="setView('money')">Money</button>
+        </div>
         <div class="qs-chart__controls">
           <button
             class="qs-chart__ctrl"
@@ -362,7 +415,7 @@ onUnmounted(() => {
           <div v-for="row in hover.rows" :key="row.key" class="qs-chart__tooltip-row">
             <span class="qs-chart__swatch" :style="{ background: row.color }" />
             <span class="qs-chart__tooltip-name">{{ row.label }}</span>
-            <span class="qs-chart__tooltip-value">{{ row.value === null ? '—' : `${equityFormat.format(row.value)}×` }}</span>
+            <span class="qs-chart__tooltip-value">{{ row.value === null ? '—' : showMoney ? moneyFormat(row.value) : `${equityFormat.format(row.value)}×` }}</span>
           </div>
         </div>
       </div>

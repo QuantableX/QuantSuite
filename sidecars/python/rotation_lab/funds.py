@@ -238,6 +238,9 @@ class FundRun:
     #: The money in the fund and the money put in so far, per 1 of amount. Without deposits ``value`` is ``equity``.
     value: pd.Series = field(default_factory=lambda: pd.Series(dtype=float))
     put_in: pd.Series = field(default_factory=lambda: pd.Series(dtype=float))
+    #: Each member's money after every close (columns = members), and the fund's own cash, per 1 of amount.
+    member_values: pd.DataFrame = field(default_factory=pd.DataFrame)
+    cash: pd.Series = field(default_factory=lambda: pd.Series(dtype=float))
 
 
 def is_month_start(day: pd.Timestamp, previous: pd.Timestamp) -> bool:
@@ -268,6 +271,7 @@ def run_fund(curves: pd.DataFrame, rule: FundRule, start: pd.Timestamp | None = 
     cash = 1.0 - float(held.sum())
     values, rebalances = [1.0], []
     money, paid = [1.0], [1.0]
+    member_rows, cash_rows = [held.copy()], [cash]
     units, put_in = 1.0, 1.0
     spent = 0.0
     columns = returns.to_numpy()
@@ -303,11 +307,78 @@ def run_fund(curves: pd.DataFrame, rule: FundRule, start: pd.Timestamp | None = 
         values.append(total / units)
         money.append(total)
         paid.append(put_in)
+        member_rows.append(held.copy())
+        cash_rows.append(cash)
     last_total = float(held.sum()) + cash
     final = {k: float(v) / last_total for k, v in zip(members, held)} if last_total > 0 else {k: 0.0 for k in members}
     index = days[first:]
     return FundRun(pd.Series(values, index=index, name="fund"), rebalances, final, split_on(returns, len(days) - 1, rule),
-                   spent, pd.Series(money, index=index, name="value"), pd.Series(paid, index=index, name="put_in"))
+                   spent, pd.Series(money, index=index, name="value"), pd.Series(paid, index=index, name="put_in"),
+                   pd.DataFrame(member_rows, index=index, columns=members), pd.Series(cash_rows, index=index, name="cash"))
+
+
+def daily_holdings(held: pd.Series, weights: pd.Series | None, cash: str) -> pd.Series:
+    """What a member holds at each UTC daily close, as {symbol: share of its money}: its portfolio weights, else its
+    one holding. Holding nothing is holding its cash: USD, or a Single Asset pair's quote."""
+    source = weights if weights is not None else held
+    mixes = []
+    for value in source.to_numpy(dtype=object):
+        if weights is not None:
+            mix = {str(k): float(v) for k, v in value.items() if float(v) > 0} if isinstance(value, dict) and value else {}
+        else:
+            mix = {} if value is None or (isinstance(value, float) and math.isnan(value)) else {str(value): 1.0}
+        mixes.append(mix or {cash: 1.0})
+    index = pd.DatetimeIndex(source.index)
+    if index.tz is not None:
+        index = index.tz_convert("UTC").tz_localize(None)
+    days = index.normalize()
+    last = ~days.duplicated(keep="last")
+    return pd.Series([m for m, keep in zip(mixes, last) if keep], index=days[last], dtype=object)
+
+
+def mix_on(holdings: pd.Series, day: pd.Timestamp) -> dict[str, float]:
+    """A member's holdings at the close of ``day``: its last close on or before it (nothing known = nothing held)."""
+    at = int(holdings.index.searchsorted(day, side="right")) - 1
+    return holdings.iloc[at] if at >= 0 else {}
+
+
+def positions_on(run: FundRun, holdings: dict[str, pd.Series], day: pd.Timestamp, cash: str = "USD") -> dict[str, tuple[float, list[str]]]:
+    """The fund's coins at the close of ``day``: symbol -> (money per 1 of amount, the members holding it). The fund's
+    own cash (a split under 100%) is ``cash`` held by no member."""
+    out: dict[str, tuple[float, list[str]]] = {}
+
+    def add(symbol: str, money: float, member: str | None) -> None:
+        if money <= 1e-12:
+            return
+        value, members = out.get(symbol, (0.0, []))
+        out[symbol] = (value + money, members + ([member] if member and member not in members else []))
+
+    for member, money in run.member_values.loc[day].items():
+        for symbol, share in mix_on(holdings[member], day).items():
+            add(symbol, float(money) * share, member)
+        rest = float(money) * (1 - sum(mix_on(holdings[member], day).values()))
+        add(cash, rest, member)
+    add(cash, float(run.cash.loc[day]), None)
+    return out
+
+
+def positions_history(run: FundRun, holdings: dict[str, pd.Series], cash: str = "USD") -> list[dict]:
+    """The fund's positions over time, newest first: a new row whenever a member's set of holdings changes or a member
+    gains or loses its money. Each row has the shares at its first close."""
+    rows: list[dict] = []
+    previous = None
+    for day in run.member_values.index:
+        values = run.member_values.loc[day]
+        key = tuple(sorted((m, tuple(sorted(mix_on(holdings[m], day)))) for m, v in values.items() if v > 1e-12))
+        if key != previous:
+            positions = positions_on(run, holdings, day, cash)
+            total = sum(v for v, _ in positions.values())
+            shares = {s: v / total for s, (v, _) in sorted(positions.items(), key=lambda item: -item[1][0])} if total > 0 else {}
+            rows.append({"from": day, "to": day, "shares": shares})
+            previous = key
+        else:
+            rows[-1]["to"] = day
+    return rows[::-1]
 
 
 def correlation(curves: pd.DataFrame) -> pd.DataFrame:

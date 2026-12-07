@@ -414,3 +414,19 @@ test('a savings plan grows with the curve from the bar each deposit arrives on',
   assert.deepEqual(planOf({ startAmount: 2500, monthlyDeposit: 50 }), { start: 2500, monthly: 50 })
   assert.deepEqual(planOf({ startAmount: -1, monthlyDeposit: Number.NaN }), { start: 1000, monthly: 0 })
 })
+
+test('the money chart has the plan on every bar, with and without deposits', async () => {
+  const { moneySeries, moneyOf } = await import('../modules/systems/app/utils/deposits.ts')
+  const curve = [
+    { time: '2025-01-01', value: 1 }, { time: '2025-01-31', value: 1.05 },
+    { time: '2025-02-01', value: 1.05 }, { time: '2025-02-28', value: 1.1025 },
+  ]
+  const starts = [{ time: '2025-02-01', keep: 1 }]
+  const series = moneySeries(curve, starts, { start: 1000, monthly: 100 })
+  assert.deepEqual(series.map(p => p.putIn), [1000, 1000, 1100, 1100])
+  assert.deepEqual(series.map(p => Math.round(p.value * 100) / 100), [1000, 1050, 1150, 1207.5])
+  assert.deepEqual(series.map(p => Math.round(p.without * 100) / 100), [1000, 1050, 1050, 1102.5])
+  // Its last point is the table's money, and without deposits both lines are the same.
+  assert.deepEqual(moneyOf(curve, starts, { start: 1000, monthly: 100 }), { putIn: 1100, value: series.at(-1).value })
+  assert.ok(moneySeries(curve, undefined, { start: 1000, monthly: 0 }).every(p => p.value === p.without && p.putIn === 1000))
+})

@@ -84,12 +84,28 @@ pub(crate) fn validate(fund: &Value, known: impl Fn(&str) -> bool, new_id: Strin
     if method == "fixed" && fixed_total <= 0.0 {
         return Err("Fixed % needs a share for at least one system.".into());
     }
+    let day = |text: &str, what: &str| {
+        chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").map_err(|_| format!("The {what} must be a date (YYYY-MM-DD)."))
+    };
+    // The backtest window. A fund saved before it existed has none, and its members keep their own windows.
+    let window = match (text_of(fund, "startDate"), text_of(fund, "endDate")) {
+        (None, None) => None,
+        (Some(start), Some(end)) => {
+            let (first, last) = (day(start, "backtest start")?, day(end, "backtest end")?);
+            if last <= first {
+                return Err("The backtest end must be after its start.".into());
+            }
+            if last > day(&today, "date")? {
+                return Err("The backtest end cannot be after today.".into());
+            }
+            Some((start.to_string(), end.to_string()))
+        }
+        _ => return Err("A backtest window needs a start and an end.".into()),
+    };
     let live_start = text_of(fund, "liveStartDate").map(String::from).unwrap_or(today);
-    if chrono::NaiveDate::parse_from_str(&live_start, "%Y-%m-%d").is_err() {
-        return Err("The live start must be a date (YYYY-MM-DD).".into());
-    }
+    day(&live_start, "live start")?;
     let id = text_of(fund, "id").map(String::from).unwrap_or(new_id);
-    Ok(json!({
+    let mut saved = json!({
         "id": id,
         "name": name,
         "amount": amount,
@@ -102,7 +118,12 @@ pub(crate) fn validate(fund: &Value, known: impl Fn(&str) -> bool, new_id: Strin
         "kellyFraction": kelly,
         "fixedPct": fixed,
         "liveStartDate": live_start,
-    }))
+    });
+    if let Some((start, end)) = window {
+        saved["startDate"] = json!(start);
+        saved["endDate"] = json!(end);
+    }
+    Ok(saved)
 }
 
 #[tauri::command(async)]
@@ -155,6 +176,8 @@ fn run_params(fund: &Value, data: &crate::PersistedStore, live: bool) -> Value {
         "monthlyDeposit": fund.get("monthlyDeposit").cloned().unwrap_or(json!(0.0)),
         "live": live,
         "liveStartDate": fund.get("liveStartDate"),
+        "startDate": fund.get("startDate"),
+        "endDate": fund.get("endDate"),
         "rule": fund,
     })
 }
@@ -222,6 +245,27 @@ mod tests {
     }
 
     #[test]
+    fn the_backtest_window_is_kept_checked_and_sent_to_the_engine() {
+        let mut f = fund();
+        f["startDate"] = json!("2023-01-01");
+        f["endDate"] = json!("2026-11-06");
+        let saved = check(&f).unwrap();
+        assert_eq!((saved["startDate"].as_str(), saved["endDate"].as_str()), (Some("2023-01-01"), Some("2026-11-06")));
+        let data: crate::PersistedStore = serde_json::from_value(json!({ "systems": [] })).unwrap();
+        let params = run_params(&saved, &data, false);
+        assert_eq!((params["startDate"].as_str(), params["endDate"].as_str()), (Some("2023-01-01"), Some("2026-11-06")));
+        // An end before the start, an end after today, a start without an end.
+        for (start, end) in [("2024-05-01", "2024-04-30"), ("2024-05-01", "2026-11-07"), ("2024-05-01", "")] {
+            let mut bad = fund();
+            bad["startDate"] = json!(start);
+            bad["endDate"] = json!(end);
+            assert!(check(&bad).is_err(), "{start}..{end} passed");
+        }
+        // A fund from before the window keeps none.
+        assert!(check(&fund()).unwrap().get("startDate").is_none());
+    }
+
+    #[test]
     fn a_monthly_deposit_is_kept_and_sent_to_the_engine() {
         let mut f = fund();
         f["monthlyDeposit"] = json!(100);
@@ -251,6 +295,8 @@ mod tests {
             ("liveStartDate", json!("soon")),
             ("monthlyDeposit", json!(-1)),
             ("monthlyDeposit", json!("ten")),
+            ("startDate", json!("2025-02-30")),
+            ("startDate", json!("2025-01-01")),
         ] {
             let mut bad = fund();
             bad[key] = value.clone();

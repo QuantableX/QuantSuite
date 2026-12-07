@@ -47,6 +47,10 @@ onActivated(refresh)
       <span class="qs-fund-side__name" :title="fund.name">{{ fund.name }}</span>
       <div class="qs-fund-side__row"><span>Amount</span><span class="mono">{{ money(fund.amount) }}</span></div>
       <div class="qs-fund-side__row"><span>Monthly deposit</span><span class="mono">{{ money(fund.monthlyDeposit ?? 0) }}</span></div>
+      <template v-if="fund.startDate && fund.endDate">
+        <div class="qs-fund-side__row"><span>Backtest start</span><span class="mono">{{ fund.startDate }}</span></div>
+        <div class="qs-fund-side__row"><span>Backtest end</span><span class="mono">{{ fund.endDate }}</span></div>
+      </template>
       <div class="qs-fund-side__row"><span>Method</span><span>{{ methodLabel(fund.method) }}</span></div>
       <div v-if="usesPerformance(fund.method)" class="qs-fund-side__row"><span>Lookback</span><span class="mono">{{ fund.lookbackDays }} days</span></div>
       <div v-if="usesPerformance(fund.method)" class="qs-fund-side__row"><span>Cap per system</span><span class="mono">{{ fund.capPct }}%</span></div>

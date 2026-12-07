@@ -67,7 +67,7 @@ onMounted(() => { void funds.load() })
     <p v-if="saveError" class="qs-fund-run__error" role="alert">{{ saveError }}</p>
 
     <div v-if="result" class="qs-fund-run__results">
-      <SystemsBacktestEquityChart v-if="hasCurve" :result="result" class="qs-fund-run__chart" />
+      <SystemsBacktestEquityChart v-if="hasCurve" :result="result" :money="result.fund.moneyCurve ?? null" class="qs-fund-run__chart" />
       <div v-else class="card qs-fund-run__chart qs-fund-run__empty">No equity data in this window.</div>
       <div class="qs-fund-run__grid">
         <SystemsBacktestMetricsTable :result="result" />
