@@ -3,6 +3,7 @@ import { useEngine } from '#systems/composables/useEngine'
 import type { RunConfig, SystemMeta } from '#systems/types'
 import { defaultSingleAsset } from '#systems/utils/systemMode'
 import { liveDateError, liveToday } from '#systems/utils/liveTracking'
+import { DEFAULT_START_AMOUNT } from '#systems/utils/deposits'
 
 function localIso(d: Date): string {
   const y = d.getFullYear()
@@ -32,6 +33,8 @@ export function defaultRunConfig(systemId?: string): RunConfig {
     startDate: isoDaysAgo(365 * 3),
     endDate: isoToday(),
     liveStartDate: liveToday(),
+    startAmount: DEFAULT_START_AMOUNT,
+    monthlyDeposit: 0,
     rankingSource: 'auto',
     // New strategies read daily snapshots; loaded configs without the field
     // stay weekly (see fetchConfig), so LCES keeps its numbers.

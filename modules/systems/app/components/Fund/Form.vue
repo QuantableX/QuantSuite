@@ -11,7 +11,10 @@ const systems = useSystemsStore()
 const funds = useFundsStore()
 
 function fresh(): Fund {
-  return props.fund ? JSON.parse(JSON.stringify(props.fund)) : emptyFund()
+  if (!props.fund) return emptyFund()
+  const copy: Fund = JSON.parse(JSON.stringify(props.fund))
+  copy.monthlyDeposit ??= 0  // saved before deposits existed
+  return copy
 }
 const form = ref<Fund>(fresh())
 const filter = ref('')
@@ -54,6 +57,7 @@ async function save() {
     <section class="card qs-fund-form__panel">
       <label class="qs-fund-form__wide"><span class="label">Name</span><input v-model="form.name" class="input" required maxlength="80" placeholder="My fund" :disabled="busy" /></label>
       <label><span class="label">Amount ($)</span><input v-model.number="form.amount" class="input" type="number" min="0" step="any" required :disabled="busy" /></label>
+      <label><span class="label">Monthly deposit ($)</span><input v-model.number="form.monthlyDeposit" class="input" type="number" min="0" step="any" :disabled="busy" /></label>
       <label><span class="label">Rebalance</span>
         <select v-model="form.rebalance" class="select" :disabled="busy"><option v-for="r in FUND_REBALANCES" :key="r.id" :value="r.id">{{ r.label }}</option></select>
       </label>
@@ -72,6 +76,7 @@ async function save() {
         {{ method?.hint }}
         <template v-if="form.method === 'equal' && known.length">{{ money(equalShare) }} per system.</template>
         <template v-if="form.method === 'fixed'">{{ fixedTotal }}% assigned.</template>
+        <template v-if="form.monthlyDeposit > 0">{{ money(form.monthlyDeposit) }} more on the 1st of every month, split like the method splits that day.</template>
         <template v-if="usesPerformance(form.method)">Until a full lookback exists the split is Equal. A system that lost money over the lookback gets nothing, except under Inverse volatility.</template>
       </p>
     </section>

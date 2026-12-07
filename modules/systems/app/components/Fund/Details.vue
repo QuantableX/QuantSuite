@@ -19,6 +19,9 @@ const mc = computed(() => robust.value.monteCarlo)
 const mixed = computed(() => [...robust.value.lookbacks, ...robust.value.windows].some(row => row.beatsEqual === false))
 const baseline = computed(() => fund.value.method === 'equal')
 
+function signed(amount: number) {
+  return `${amount > 0 ? '+' : ''}${money(amount)}`
+}
 function beats(value: boolean | null) {
   return value === null ? '—' : value ? 'Yes' : 'No'
 }
@@ -48,6 +51,10 @@ function heat(value: number | null) {
         </table>
         <div class="qs-fund-details__facts">
           <span>Value <b class="mono">{{ money(fund.value) }}</b></span>
+          <template v-if="fund.putIn != null">
+            <span>Put in <b class="mono">{{ money(fund.putIn) }}</b></span>
+            <span>Profit <b class="mono" :class="fund.value >= fund.putIn ? 'qs-fund-details__up' : 'qs-fund-details__down'">{{ signed(fund.value - fund.putIn) }}</b></span>
+          </template>
           <span>Cash <b class="mono">{{ money(fund.cash) }}</b></span>
           <span>Moving costs <b class="mono">{{ money(fund.cost) }}</b></span>
           <span>Next rebalance <b class="mono">{{ fund.nextRebalance ?? 'Never' }}</b></span>
@@ -124,6 +131,8 @@ function heat(value: number | null) {
 .qs-fund-details__name { max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
 .qs-fund-details__facts { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--qs-text-secondary); }
 .qs-fund-details__facts b { font-weight: 500; color: var(--qs-text); }
+.qs-fund-details__facts b.qs-fund-details__up { color: var(--qs-success); }
+.qs-fund-details__facts b.qs-fund-details__down { color: var(--qs-error); }
 .qs-fund-details__note { margin: 0; font-size: 12px; line-height: 1.5; color: var(--qs-text-muted); }
 .qs-fund-details__warn { color: var(--qs-error); }
 </style>

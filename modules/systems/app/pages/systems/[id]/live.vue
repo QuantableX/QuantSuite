@@ -5,6 +5,7 @@ import { useSystemsStore } from '#systems/stores/systems'
 import { useConfigStore } from '#systems/stores/config'
 import { useLiveStore } from '#systems/stores/live'
 import { matchesMarket } from '#systems/utils/systemMode'
+import { planOf } from '#systems/utils/deposits'
 import SystemsLiveOverview from '#systems/components/Live/Overview.vue'
 import SystemsBacktestResultPanels from '#systems/components/Backtest/ResultPanels.vue'
 
@@ -18,6 +19,7 @@ const system = computed(() => systems.byId(systemId.value))
 const planned = computed(() => system.value?.status !== 'ready')
 const state = computed(() => live.stateFor(systemId.value))
 const cfg = computed(() => config.get(systemId.value))
+const plan = computed(() => planOf(cfg.value))
 const result = computed(() => state.value.result && matchesMarket(state.value.result, cfg.value) ? state.value.result : null)
 const tracking = computed(() => result.value?.tracking)
 const startChanged = computed(() => tracking.value && tracking.value.startDate !== cfg.value.liveStartDate)
@@ -60,7 +62,7 @@ function run() {
       </div>
       <SystemsBacktestResultPanels :result="tracking"
         :empty-message="tracking.skippedStrategies?.length ? 'The selected strategy could not be evaluated. Check the indicator data shown above.' : 'No confirmed candles to track in this window. Choose an earlier live start day in Settings, or wait for a candle to close.'">
-        <template #overview><SystemsLiveOverview :result="result" /></template>
+        <template #overview><SystemsLiveOverview :result="result" :plan="plan" /></template>
       </SystemsBacktestResultPanels>
     </template>
 

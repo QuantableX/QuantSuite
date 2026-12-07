@@ -1,7 +1,11 @@
 <script setup lang="ts">
+import { formatMoney } from '@quantsuite/core'
 import type { BacktestResult, PerformanceMetrics, StrategyRun } from '#systems/types'
+import { moneyOf, type Money, type MoneyPlan } from '#systems/utils/deposits'
 
-const props = defineProps<{ result: BacktestResult; strategyOnly?: boolean }>()
+/** `plan`: the system's start amount and monthly deposit, turned into money for every column. A fund's runs bring
+ *  their own money (its simulation splits the deposits), so the fund passes none. */
+const props = defineProps<{ result: BacktestResult; strategyOnly?: boolean; plan?: MoneyPlan }>()
 
 type Fmt = 'mult' | 'pct' | 'ratio'
 /** `mult` compares against 1.0 (break-even), `sign` against 0. */
@@ -32,6 +36,8 @@ interface Column {
   /** A trend key such as `dcl_opt`, set like the sidebar's chips. */
   kind?: boolean
   title?: string
+  /** Null where it cannot be told: deposits planned but no month starts from the engine. */
+  money: Money | null
 }
 
 /** Indicator runs go by their key, as the sidebar's Trend and Compare chips
@@ -41,8 +47,12 @@ function isKeyed(run: StrategyRun): boolean {
 }
 
 const columns = computed<Column[]>(() => {
+  const plan = props.plan
+  const money = (curve: BacktestResult['equityStrategy'] | undefined, starts: StrategyRun['monthStarts']) =>
+    plan && curve ? moneyOf(curve, starts, plan) : null
   if (props.strategyOnly) {
-    return [{ key: 'strategy', label: 'Strategy', metrics: props.result.metricsStrategy, strong: true }]
+    return [{ key: 'strategy', label: 'Strategy', metrics: props.result.metricsStrategy, strong: true,
+      money: money(props.result.equityStrategy, props.result.monthStarts) }]
   }
 
   // One column per trend signal, the configured indicator first and tinted;
@@ -56,15 +66,36 @@ const columns = computed<Column[]>(() => {
     strong: i === 0,
     kind: named && isKeyed(run),
     title: run.label,
+    money: run.money ?? money(run.equityStrategy, run.monthStarts),
   }))
   for (const [name, m] of Object.entries(props.result.metricsBenchmarks)) {
-    cols.push({ key: `bench:${name}`, label: name, metrics: m })
+    // No month starts for a benchmark: its money shows without deposits only.
+    cols.push({ key: `bench:${name}`, label: name, metrics: m, money: money(props.result.benchmarks[name], undefined) })
   }
   for (const [sym, m] of Object.entries(props.result.metricsBuyAndHold)) {
-    cols.push({ key: `bh:${sym}`, label: `B&H ${sym}`, metrics: m })
+    cols.push({ key: `bh:${sym}`, label: `B&H ${sym}`, metrics: m,
+      money: money(props.result.buyAndHold[sym], props.result.buyAndHoldMonthStarts?.[sym]) })
   }
   return cols
 })
+
+/** Every column starts with the same money; the first that can tell says how much. */
+const putIn = computed(() => columns.value.find(c => c.money)?.money?.putIn ?? null)
+/** The money at the end, deposits included, and that minus the money put in. */
+const moneyRows: { key: 'value' | 'profit'; label: string }[] = [
+  { key: 'value', label: 'Value' },
+  { key: 'profit', label: 'Profit' },
+]
+
+function cash(c: Column, key: 'value' | 'profit'): number | null {
+  if (!c.money) return null
+  return key === 'value' ? c.money.value : c.money.value - c.money.putIn
+}
+
+function dollars(value: number | null, signed = false): string {
+  if (value === null || !Number.isFinite(value)) return '—'
+  return formatMoney(value, 'USD', { minimumFractionDigits: 2, maximumFractionDigits: 2, ...(signed ? { signDisplay: 'exceptZero' } : {}) })
+}
 
 function onTableWheel(event: WheelEvent) {
   // Preserve zoom and native horizontal trackpad / Shift-wheel gestures.
@@ -99,7 +130,10 @@ function tone(value: number | null | undefined, kind?: Tone): string {
 
 <template>
   <div class="card qs-metrics">
-    <h3 class="qs-metrics__title">Performance Metrics</h3>
+    <div class="qs-metrics__head">
+      <h3 class="qs-metrics__title">Performance Metrics</h3>
+      <span v-if="putIn !== null" class="qs-metrics__putin">Put in <b class="mono">{{ dollars(putIn) }}</b></span>
+    </div>
     <div class="qs-metrics__scroll" @wheel="onTableWheel">
       <table class="qs-metrics__table">
         <thead>
@@ -128,6 +162,19 @@ function tone(value: number | null | undefined, kind?: Tone): string {
               {{ fmt(c.metrics[row.key], row.fmt) }}
             </td>
           </tr>
+          <template v-if="putIn !== null">
+            <tr v-for="row in moneyRows" :key="row.key">
+              <th class="qs-metrics__rowlabel">{{ row.label }}</th>
+              <td
+                v-for="c in columns"
+                :key="`${row.key}-${c.key}`"
+                class="qs-metrics__val mono"
+                :class="[{ 'qs-metrics__val--strong': c.strong }, row.key === 'profit' ? tone(cash(c, 'profit'), 'sign') : '']"
+              >
+                {{ dollars(cash(c, row.key), row.key === 'profit') }}
+              </td>
+            </tr>
+          </template>
         </tbody>
       </table>
     </div>
@@ -142,11 +189,35 @@ function tone(value: number | null | undefined, kind?: Tone): string {
   padding: var(--qss-panel-pad);
 }
 
-.qs-metrics__title {
+.qs-metrics__head {
   flex-shrink: 0;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--qss-gap);
   margin: 0 0 var(--qss-gap-tight);
+  min-width: 0;
+}
+
+.qs-metrics__title {
+  margin: 0;
   font-size: var(--qss-text-section);
   font-weight: 600;
+}
+
+.qs-metrics__putin {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--qss-text-label);
+  color: var(--qs-text-muted);
+}
+
+.qs-metrics__putin b {
+  margin-left: 4px;
+  font-weight: 500;
+  color: var(--qs-text);
 }
 
 .qs-metrics__scroll {
@@ -163,7 +234,8 @@ function tone(value: number | null | undefined, kind?: Tone): string {
   border-collapse: collapse;
   font-size: var(--qss-text-label);
   font-variant-numeric: tabular-nums;
-  line-height: 20px;
+  /* Ten rows with the money: they still fit the 260px a small window leaves; with room to spare they spread out. */
+  line-height: 18px;
 }
 
 .qs-metrics__col,
