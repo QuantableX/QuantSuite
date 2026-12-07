@@ -22,6 +22,7 @@ export function emptyFund(): Fund {
     id: '',
     name: '',
     amount: 500,
+    monthlyDeposit: 0,
     members: [],
     method: 'equal',
     lookbackDays: 180,

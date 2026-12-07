@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import type { LiveResult } from '#systems/types'
+import type { MoneyPlan } from '#systems/utils/deposits'
 import SystemsBacktestMetricsTable from '#systems/components/Backtest/MetricsTable.vue'
 import SystemsLiveRanking from '#systems/components/Live/Ranking.vue'
 import SystemsLiveSingleAsset from '#systems/components/Live/SingleAsset.vue'
 
-const props = defineProps<{ result: LiveResult }>()
+const props = defineProps<{ result: LiveResult; plan?: MoneyPlan }>()
 const single = computed(() => props.result.mode === 'single_asset')
 
 /** Portfolio mode's shares as one line, in the engine's order (rank, cash last): "SOL 40% · ETH 30% · USD 30%". */
@@ -26,7 +27,7 @@ const next = computed(() => shares(props.result.portfolioTarget) ?? props.result
 <template>
   <section class="card qs-live-overview" aria-label="Current stats">
     <div class="qs-live-overview__body">
-      <SystemsBacktestMetricsTable v-if="result.tracking" :result="result.tracking" strategy-only />
+      <SystemsBacktestMetricsTable v-if="result.tracking" :result="result.tracking" strategy-only :plan="plan" />
       <div v-else class="qs-live-overview__empty">No performance data in this window.</div>
       <div class="qs-live-overview__standings">
         <SystemsLiveSingleAsset v-if="single" :result="result" compact />

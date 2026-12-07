@@ -29,7 +29,7 @@ interface RunEvent { event: string; at: string; message?: string }
 interface Queued { id: string; system: string | null; fast: boolean; queued_at: string; error: string | null }
 
 /** Fields a check's result does not depend on. */
-const IGNORED = new Set(['endDate', 'compareTrends', 'liveStartDate', 'minRequestInterval'])
+const IGNORED = new Set(['endDate', 'compareTrends', 'liveStartDate', 'minRequestInterval', 'startAmount', 'monthlyDeposit'])
 
 const runs = ref<Run[]>([])
 const job = ref<Job | null>(null)

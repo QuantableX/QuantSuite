@@ -284,12 +284,13 @@ async function toggleEngine() {
   flex: 1 1 auto;
 }
 
-/* Wide: the form's sections side by side, a third column for the signals. */
+/* Wide: the form's sections side by side, a third column for the signals. Every section of RunConfigForm needs
+   its area here: one without lands in an extra implicit column and squeezes the others. */
 @container manual-settings (min-width: 1240px) {
   .qs-settings .qs-settings__form {
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    grid-template-areas: 'heading heading heading' 'universe window signals' 'universe costs signals';
-    grid-template-rows: auto auto 1fr;
+    grid-template-areas: 'heading heading heading' 'universe window signals' 'universe money signals' 'portfolio costs signals';
+    grid-template-rows: auto auto auto 1fr;
   }
 }
 
@@ -317,7 +318,7 @@ async function toggleEngine() {
   .qs-settings__grid { flex: none; grid-template-columns: minmax(0, 1fr); }
   .qs-settings .qs-settings__form,
   .qs-settings__side { overflow-y: visible; }
-  [data-panel='configuration'] .qs-settings__form { grid-template-areas: 'universe universe' 'window costs'; }
+  [data-panel='configuration'] .qs-settings__form { grid-template-areas: 'universe universe' 'portfolio portfolio' 'window costs' 'money money'; }
   [data-panel='configuration'] .qs-settings__form :deep(.qs-form__section--universe .qs-form__grid) { grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); }
   [data-panel='configuration'] .qs-settings__form :deep(.qs-form__section--signals) { display: none; }
   [data-panel='signals'] .qs-settings__form { grid-template-columns: minmax(0, 1fr); grid-template-areas: 'signals'; }
@@ -332,7 +333,7 @@ async function toggleEngine() {
   .qs-settings__identity { grid-template-columns: minmax(0, 1fr) 140px; }
   .qs-settings__name, .qs-settings__description, .qs-settings__manage { grid-column: 1 / -1; }
   [data-panel='data'] .qs-settings__side { grid-template-columns: minmax(0, 1fr); }
-  [data-panel='configuration'] .qs-settings__form { grid-template-columns: minmax(0, 1fr); grid-template-areas: 'universe' 'window' 'costs'; }
+  [data-panel='configuration'] .qs-settings__form { grid-template-columns: minmax(0, 1fr); grid-template-areas: 'universe' 'portfolio' 'window' 'money' 'costs'; }
   [data-panel='configuration'] .qs-settings__form :deep(.qs-form__section--universe .qs-form__grid) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 </style>

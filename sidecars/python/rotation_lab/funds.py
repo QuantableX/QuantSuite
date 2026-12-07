@@ -230,34 +230,57 @@ class Rebalance:
 
 @dataclass(frozen=True)
 class FundRun:
-    equity: pd.Series          # fund value per 1 of amount
+    equity: pd.Series          # fund performance per 1 of amount: deposits buy shares, so they do not move it
     rebalances: list[Rebalance]
     final_weights: dict[str, float]    # what the fund holds after the last close
     target_weights: dict[str, float]   # what the rule would split into at the last close
     cost: float                # total cost of moving money, per 1 of amount
+    #: The money in the fund and the money put in so far, per 1 of amount. Without deposits ``value`` is ``equity``.
+    value: pd.Series = field(default_factory=lambda: pd.Series(dtype=float))
+    put_in: pd.Series = field(default_factory=lambda: pd.Series(dtype=float))
 
 
-def run_fund(curves: pd.DataFrame, rule: FundRule, start: pd.Timestamp | None = None) -> FundRun:
+def is_month_start(day: pd.Timestamp, previous: pd.Timestamp) -> bool:
+    """The first close of a new month: the day a monthly deposit arrives."""
+    return (day.year, day.month) != (previous.year, previous.month)
+
+
+def run_fund(curves: pd.DataFrame, rule: FundRule, start: pd.Timestamp | None = None, deposit: float = 0.0) -> FundRun:
     """The fund over ``curves`` (aligned daily member equity). From ``start`` on it holds money; bars before it only
-    feed the lookback. Fees of moving money are charged when it moves."""
+    feed the lookback. Fees of moving money are charged when it moves.
+
+    ``deposit`` (per 1 of amount) arrives at the first close of every month after the first day and is split like the
+    rule splits on that day; money entering a member pays the fee like any moved dollar. On a rebalance day it goes in
+    through the rebalance. Deposits buy fund shares at the day's value, so ``equity`` stays the fund's own performance
+    and ``value`` holds the money."""
+    empty = pd.Series(dtype=float)
     if curves.empty:
-        return FundRun(pd.Series(dtype=float), [], {}, {}, 0.0)
+        return FundRun(empty, [], {}, {}, 0.0, empty, empty)
     members = list(curves.columns)
     returns = curves.pct_change().fillna(0.0)
     days = curves.index
     first = 0 if start is None else int(days.searchsorted(pd.Timestamp(start)))
     if first >= len(days):
-        return FundRun(pd.Series(dtype=float), [], {}, {}, 0.0)
+        return FundRun(empty, [], {}, {}, 0.0, empty, empty)
     # The first split comes from the bars before the fund's first day; none means Equal.
     opening = split_on(returns, first - 1, rule) if first > 0 else split_on(returns, -1, rule)
     held = np.array([opening[k] for k in members])
     cash = 1.0 - float(held.sum())
     values, rebalances = [1.0], []
+    money, paid = [1.0], [1.0]
+    units, put_in = 1.0, 1.0
     spent = 0.0
     columns = returns.to_numpy()
     for t in range(first + 1, len(days)):
         held = held * (1 + columns[t])
         total = float(held.sum()) + cash
+        arrives = deposit > 0 and is_month_start(days[t], days[t - 1])
+        if arrives:
+            if total > 0:
+                units += deposit * units / total
+            cash += deposit
+            total += deposit
+            put_in += deposit
         if is_rebalance_day(days[t], days[t - 1], rule.rebalance):
             target = split_on(returns, t, rule)
             wanted = np.array([target[k] for k in members]) * total
@@ -268,10 +291,23 @@ def run_fund(curves: pd.DataFrame, rule: FundRule, start: pd.Timestamp | None = 
             held = np.array([target[k] for k in members]) * total
             cash = total - float(held.sum())
             rebalances.append(Rebalance(days[t], dict(zip(members, held.tolist())), cash, cost))
-        values.append(total)
+        elif arrives:
+            target = split_on(returns, t, rule)
+            share = np.array([target[k] for k in members])
+            invested = deposit * float(share.sum())
+            cost = invested * rule.fee_rate
+            total -= cost
+            spent += cost
+            held = held + share * deposit * (1 - rule.fee_rate)
+            cash -= invested
+        values.append(total / units)
+        money.append(total)
+        paid.append(put_in)
     last_total = float(held.sum()) + cash
     final = {k: float(v) / last_total for k, v in zip(members, held)} if last_total > 0 else {k: 0.0 for k in members}
-    return FundRun(pd.Series(values, index=days[first:], name="fund"), rebalances, final, split_on(returns, len(days) - 1, rule), spent)
+    index = days[first:]
+    return FundRun(pd.Series(values, index=index, name="fund"), rebalances, final, split_on(returns, len(days) - 1, rule),
+                   spent, pd.Series(money, index=index, name="value"), pd.Series(paid, index=index, name="put_in"))
 
 
 def correlation(curves: pd.DataFrame) -> pd.DataFrame:

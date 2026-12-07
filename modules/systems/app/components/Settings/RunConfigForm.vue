@@ -3,6 +3,7 @@ import { paramDiff, paramProblems, type ParamValues } from '@quantsuite/ui'
 import type { SmitheryCatalogEntry } from '@quantsuite/core'
 import { useConfigStore } from '#systems/stores/config'
 import { liveToday } from '#systems/utils/liveTracking'
+import { DEFAULT_START_AMOUNT } from '#systems/utils/deposits'
 import { useIndicatorOptions } from '#systems/composables/useIndicatorOptions'
 import SystemsSettingsMarketFilterSelect from '#systems/components/Settings/MarketFilterSelect.vue'
 import SystemsSettingsSingleAssetForm from '#systems/components/Settings/SingleAssetForm.vue'
@@ -230,6 +231,28 @@ const slipPct = computed({
       </div>
     </div>
 
+    <div class="qs-form__section qs-form__section--money">
+      <span class="qs-form__legend">Money</span>
+      <div class="qs-form__grid">
+        <div>
+          <label class="label" :for="`start-amount-${systemId}`">Start amount ($)</label>
+          <input :id="`start-amount-${systemId}`" class="input mono" type="number" min="0" step="any"
+            :value="cfg.startAmount ?? DEFAULT_START_AMOUNT"
+            @change="set('startAmount', Number(($event.target as HTMLInputElement).value))" />
+        </div>
+        <div>
+          <label class="label" :for="`monthly-deposit-${systemId}`">Monthly deposit ($)</label>
+          <input :id="`monthly-deposit-${systemId}`" class="input mono" type="number" min="0" step="any"
+            :value="cfg.monthlyDeposit ?? 0"
+            @change="set('monthlyDeposit', Number(($event.target as HTMLInputElement).value))" />
+        </div>
+      </div>
+      <p class="qs-form__hint">
+        Backtest and Live Eval show what this money becomes. A deposit arrives with the first candle of every month and buys
+        what the system holds then. The % figures stay the system's own.
+      </p>
+    </div>
+
     <div class="qs-form__section qs-form__section--signals">
       <span class="qs-form__legend">Trend Signal</span>
       <div class="qs-form__grid qs-form__grid--indicator">
@@ -350,8 +373,8 @@ const slipPct = computed({
   padding: var(--qss-panel-pad);
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  grid-template-areas: 'heading heading' 'universe signals' 'portfolio signals' 'window signals' 'costs signals';
-  grid-template-rows: auto auto auto auto 1fr;
+  grid-template-areas: 'heading heading' 'universe signals' 'portfolio signals' 'window signals' 'money signals' 'costs signals';
+  grid-template-rows: auto auto auto auto auto 1fr;
   column-gap: 24px;
   align-content: start;
 }
@@ -366,6 +389,7 @@ const slipPct = computed({
 .qs-form__section--universe { grid-area: universe; }
 .qs-form__section--portfolio { grid-area: portfolio; }
 .qs-form__section--window { grid-area: window; }
+.qs-form__section--money { grid-area: money; }
 .qs-form__section--signals { grid-area: signals; }
 .qs-form__section--costs { grid-area: costs; }
 
@@ -431,7 +455,7 @@ const slipPct = computed({
 @media (max-width: 720px) {
   .qs-form {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-areas: 'heading' 'universe' 'portfolio' 'window' 'signals' 'costs';
+    grid-template-areas: 'heading' 'universe' 'portfolio' 'window' 'money' 'signals' 'costs';
   }
 
   .qs-form__grid {

@@ -9,6 +9,8 @@ import { useActiveView } from '#systems/composables/useActiveView'
 import { aggregateName, useIndicatorOptions } from '#systems/composables/useIndicatorOptions'
 import { sortByOptions } from '#systems/utils/indicatorOptions'
 import { effectiveCadence, matchesMarket } from '#systems/utils/systemMode'
+import { planOf } from '#systems/utils/deposits'
+import { money } from '#systems/utils/funds'
 import RobustnessPanel from '#systems/components/Layout/RobustnessPanel.vue'
 import NotesDialog from '#systems/components/Layout/NotesDialog.vue'
 
@@ -21,6 +23,7 @@ const { systemId, view } = useActiveView()
 
 const system = computed(() => systems.byId(systemId.value))
 const cfg = computed(() => config.get(systemId.value))
+const plan = computed(() => planOf(cfg.value))
 const trendLabel = computed(() => {
   const ind = cfg.value.indicator
   const trend = ind.trend ?? 'ema_cross'
@@ -147,6 +150,8 @@ const notesOpen = ref(false)
       <div class="qs-context__row"><span>End</span><span>Today (UTC)</span></div>
       <div class="qs-context__row"><span>{{ cfg.mode === 'single_asset' ? 'Timeframe' : 'Cadence' }}</span><span class="mono">{{ effectiveCadence(cfg) }}</span></div>
       <div class="qs-context__row"><span>Fee</span><span class="mono">{{ (cfg.feeRate * 100).toFixed(2) }}%</span></div>
+      <div class="qs-context__row"><span>Start amount</span><span class="mono">{{ money(plan.start) }}</span></div>
+      <div class="qs-context__row"><span>Monthly deposit</span><span class="mono">{{ money(plan.monthly) }}</span></div>
     </section>
 
     <!-- Backtest context -->
@@ -156,6 +161,8 @@ const notesOpen = ref(false)
       <div class="qs-context__row"><span>End</span><span class="mono">{{ cfg.endDate }}</span></div>
       <div class="qs-context__row"><span>{{ cfg.mode === 'single_asset' ? 'Timeframe' : 'Cadence' }}</span><span class="mono">{{ effectiveCadence(cfg) }}</span></div>
       <div class="qs-context__row"><span>Fee</span><span class="mono">{{ (cfg.feeRate * 100).toFixed(2) }}%</span></div>
+      <div class="qs-context__row"><span>Start amount</span><span class="mono">{{ money(plan.start) }}</span></div>
+      <div class="qs-context__row"><span>Monthly deposit</span><span class="mono">{{ money(plan.monthly) }}</span></div>
     </section>
   </div>
   <!-- A second root in the panel's scrolling body, pinned to its bottom. -->

@@ -9,6 +9,7 @@ import SystemsSettingsMarketFilterSelect from '#systems/components/Settings/Mark
 import SystemsBacktestResultPanels from '#systems/components/Backtest/ResultPanels.vue'
 import type { MarketIndicatorConfig, TrendKind } from '#systems/types'
 import { matchesMarket } from '#systems/utils/systemMode'
+import { planOf } from '#systems/utils/deposits'
 
 const route = useRoute()
 const systems = useSystemsStore()
@@ -20,6 +21,7 @@ const system = computed(() => systems.byId(systemId.value))
 const planned = computed(() => system.value?.status !== 'ready')
 const state = computed(() => backtest.stateFor(systemId.value))
 const cfg = computed(() => config.get(systemId.value))
+const plan = computed(() => planOf(cfg.value))
 const result = computed(() => state.value.result && matchesMarket(state.value.result, cfg.value) ? state.value.result : null)
 const { options: memberOptions, trendOptions, compareOptions } = useIndicatorOptions(() => cfg.value)
 const trend = computed(() => cfg.value.indicator.trend ?? 'ema_cross')
@@ -163,7 +165,7 @@ function run() {
       <p v-if="result.strategies?.length === 0" class="qs-backtest__notice">
         No strategy could be evaluated. Choose an indicator compatible with the available data.
       </p>
-      <SystemsBacktestResultPanels v-else :result="result" />
+      <SystemsBacktestResultPanels v-else :result="result" :plan="plan" />
     </template>
 
     <div v-else-if="!state.isRunning" class="qs-empty">

@@ -138,6 +138,8 @@ fn default_run_config(system_id: &str) -> Value {
         "startDate": format!("{:04}-{:02}-{:02}", start.year(), start.month(), start.day()),
         "endDate": format!("{:04}-{:02}-{:02}", today.year(), today.month(), today.day()),
         "liveStartDate": today.to_string(),
+        "startAmount": 1000.0,
+        "monthlyDeposit": 0.0,
         "rankingSource": "auto",
         "excludeStablecoins": true,
         "excludeWrapped": true,
@@ -308,6 +310,17 @@ fn validate_run_config(config: &Value) -> Result<(), String> {
         if day.to_string() != value || day > Utc::now().date_naive() {
             return Err("Live start day must be a valid date on or before today".into());
         }
+    }
+    // Money only: Backtest and Live Eval show it in dollars, no curve depends on it. Missing = the defaults.
+    let amount = |key: &str, minimum_exclusive: bool| match config.get(key) {
+        None | Some(Value::Null) => true,
+        Some(v) => v.as_f64().is_some_and(|a| a.is_finite() && if minimum_exclusive { a > 0.0 } else { a >= 0.0 }),
+    };
+    if !amount("startAmount", true) {
+        return Err("The start amount must be above 0".into());
+    }
+    if !amount("monthlyDeposit", false) {
+        return Err("The monthly deposit must be 0 or more".into());
     }
     match config.get("mode").and_then(Value::as_str).unwrap_or("rotation") {
         "rotation" => Ok(()),
@@ -1741,6 +1754,28 @@ mod tests {
             assert!(store.update(|data| data.save_config("lces", invalid, None)).is_err());
         }
         assert_eq!(load_store(&dir.0).unwrap().system_configs["lces"], config);
+    }
+
+    #[test]
+    fn money_settings_persist_and_wrong_amounts_are_refused() {
+        let dir = TestDir::new();
+        let store = Store { data_dir: dir.0.clone(), data: Mutex::new(PersistedStore::default()) };
+        let mut config = default_run_config("lces");
+        config["startAmount"] = json!(2500);
+        config["monthlyDeposit"] = json!(100);
+        store.update(|data| data.save_config("lces", config.clone(), None)).unwrap();
+        assert_eq!(load_store(&dir.0).unwrap().system_configs["lces"], config);
+        for (key, value) in [("startAmount", json!(0)), ("startAmount", json!(-1)), ("startAmount", json!("a lot")),
+                             ("monthlyDeposit", json!(-0.01)), ("monthlyDeposit", json!(true))] {
+            let mut invalid = config.clone();
+            invalid[key] = value;
+            assert!(store.update(|data| data.save_config("lces", invalid, None)).is_err(), "{key} passed");
+        }
+        // A config from before these settings existed is still valid.
+        let mut old = config.clone();
+        old.as_object_mut().unwrap().retain(|k, _| k != "startAmount" && k != "monthlyDeposit");
+        store.update(|data| data.save_config("lces", old.clone(), None)).unwrap();
+        assert_eq!(load_store(&dir.0).unwrap().system_configs["lces"], old);
     }
 
     #[test]

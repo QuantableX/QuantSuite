@@ -56,11 +56,12 @@ onMounted(() => { void funds.load() })
       </div>
     </header>
 
+    <!-- The same track as a system's Backtest: a thin full-width bar, the step under it. -->
     <div v-if="state.isRunning" class="qs-fund-run__status">
-      <div class="qs-bar" role="progressbar" aria-label="Fund progress" :aria-valuenow="Math.round(state.progressValue * 100)" :aria-valuemin="0" :aria-valuemax="100">
-        <div class="qs-bar__fill" :style="{ width: `${Math.round(state.progressValue * 100)}%` }" />
+      <div class="qs-fund-run__bar" role="progressbar" aria-label="Fund progress" :aria-valuenow="Math.round(state.progressValue * 100)" :aria-valuemin="0" :aria-valuemax="100">
+        <div class="qs-fund-run__fill" :style="{ width: `${Math.round(state.progressValue * 100)}%` }" />
       </div>
-      <span class="qs-fund-run__progress" role="status" :title="state.progressLabel">{{ state.progressLabel || 'Working…' }}</span>
+      <span class="qs-fund-run__progress" role="status">{{ state.progressLabel || 'Working…' }}</span>
     </div>
     <p v-if="state.error" class="qs-fund-run__error" role="alert">{{ state.error }}</p>
     <p v-if="saveError" class="qs-fund-run__error" role="alert">{{ saveError }}</p>
@@ -86,9 +87,10 @@ onMounted(() => { void funds.load() })
 .qs-fund-run__title { margin: 0; font-size: var(--qss-text-title); font-weight: 600; letter-spacing: -.01em; }
 .qs-fund-run__controls { display: flex; align-items: flex-end; flex-wrap: wrap; gap: var(--qss-gap-tight); min-width: 0; }
 .qs-fund-run__control { display: flex; flex-direction: column; min-width: 130px; }
-.qs-fund-run__status { flex: 0 0 26px; display: flex; align-items: center; gap: 10px; min-width: 0; }
-.qs-fund-run__status .qs-bar { flex: 1; }
-.qs-fund-run__progress { flex: 0 1 45%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--qss-text-label); color: var(--qs-text-muted); }
+.qs-fund-run__status { flex: 0 0 26px; height: 26px; display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: 12px; line-height: 18px; color: var(--qs-text-secondary); }
+.qs-fund-run__bar { flex: 0 0 4px; width: 100%; height: 4px; border-radius: 999px; background: var(--qs-bg-card); overflow: hidden; }
+.qs-fund-run__fill { height: 100%; background: var(--qs-accent); transition: width 200ms ease; }
+.qs-fund-run__progress { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .qs-fund-run__error { flex-shrink: 0; margin: 0; color: var(--qs-error); font-size: var(--qss-text-label); overflow-wrap: anywhere; }
 .qs-fund-run__results { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: var(--qss-gap); }
 .qs-fund-run__chart { flex: 1 1 0; min-height: clamp(180px, calc(100% - 272px), 230px); }

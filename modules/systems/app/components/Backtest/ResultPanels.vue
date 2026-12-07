@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import type { BacktestResult } from '#systems/types'
+import type { MoneyPlan } from '#systems/utils/deposits'
 import SystemsBacktestEquityChart from '#systems/components/Backtest/EquityChart.vue'
 import SystemsBacktestMetricsTable from '#systems/components/Backtest/MetricsTable.vue'
 import SystemsBacktestForcedRotations from '#systems/components/Backtest/ForcedRotations.vue'
 
-const props = defineProps<{ result: BacktestResult; emptyMessage?: string }>()
+const props = defineProps<{ result: BacktestResult; emptyMessage?: string; plan?: MoneyPlan }>()
 const hasCurve = computed(() => props.result.strategies?.some(run => run.equityStrategy.length) ?? !!props.result.equityStrategy.length)
 </script>
 
@@ -13,7 +14,7 @@ const hasCurve = computed(() => props.result.strategies?.some(run => run.equityS
     <SystemsBacktestEquityChart v-if="hasCurve" :result="result" class="qs-results__chart" />
     <div v-else class="card qs-results__chart qs-results__empty">{{ emptyMessage ?? 'No equity data in this window.' }}</div>
     <div class="qs-results__grid">
-      <slot name="overview"><SystemsBacktestMetricsTable :result="result" /></slot>
+      <slot name="overview"><SystemsBacktestMetricsTable :result="result" :plan="plan" /></slot>
       <SystemsBacktestForcedRotations :result="result" />
     </div>
   </div>

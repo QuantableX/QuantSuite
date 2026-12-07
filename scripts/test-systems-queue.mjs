@@ -387,3 +387,30 @@ test('chart log coordinates retain real equity values, including losses and zero
   const steps = [1, 10, 100, 1000, 10000, 100000].map(toEquityLog)
   for (let i = 1; i < steps.length; i++) assert.ok(Math.abs(steps[i] - steps[i - 1] - 1) < 0.0001)
 })
+
+test('a savings plan grows with the curve from the bar each deposit arrives on', async () => {
+  const { moneyOf, planOf } = await import('../modules/systems/app/utils/deposits.ts')
+  // The user's example: 1,000$ start, +100$ a month, +5% a month, flat on each month's first close.
+  const curve = [
+    { time: '2025-01-01', value: 1 }, { time: '2025-01-31', value: 1.05 },
+    { time: '2025-02-01', value: 1.05 }, { time: '2025-02-28', value: 1.1025 },
+    { time: '2025-03-01', value: 1.1025 }, { time: '2025-03-31', value: 1.157625 },
+  ]
+  const starts = [{ time: '2025-02-01', keep: 1 }, { time: '2025-03-01', keep: 1 }]
+  const money = moneyOf(curve, starts, { start: 1000, monthly: 100 })
+  assert.equal(money.putIn, 1200)
+  assert.ok(Math.abs(money.value - 1372.875) < 1e-9)
+  // Up to February only: 1,207.50$ of 1,100$.
+  const feb = moneyOf(curve.slice(0, 4), starts.slice(0, 1), { start: 1000, monthly: 100 })
+  assert.ok(Math.abs(feb.value - 1207.5) < 1e-9)
+  // A deposit into a coin pays its fill; no deposit needs no month starts (an older engine, a benchmark).
+  const fee = moneyOf(curve, [{ time: '2025-02-01', keep: 0.999 }, { time: '2025-03-01', keep: 1 }], { start: 1000, monthly: 100 })
+  assert.ok(Math.abs(money.value - fee.value - 0.1 * 1.157625 / 1.05) < 1e-9)
+  assert.ok(Math.abs(moneyOf(curve, undefined, { start: 500, monthly: 0 }).value - 578.8125) < 1e-9)
+  assert.equal(moneyOf(curve, undefined, { start: 500, monthly: 10 }), null)
+  assert.equal(moneyOf([], starts, { start: 500, monthly: 10 }), null)
+  // Configs saved before the money settings get the defaults; nonsense never reaches the table.
+  assert.deepEqual(planOf({}), { start: 1000, monthly: 0 })
+  assert.deepEqual(planOf({ startAmount: 2500, monthlyDeposit: 50 }), { start: 2500, monthly: 50 })
+  assert.deepEqual(planOf({ startAmount: -1, monthlyDeposit: Number.NaN }), { start: 1000, monthly: 0 })
+})

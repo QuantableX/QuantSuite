@@ -28,6 +28,10 @@ pub(crate) fn validate(fund: &Value, known: impl Fn(&str) -> bool, new_id: Strin
         return Err("A fund's name can have at most 80 characters.".into());
     }
     let amount = fund.get("amount").and_then(Value::as_f64).filter(|a| a.is_finite() && *a > 0.0).ok_or("A fund needs an amount above 0.")?;
+    let monthly = match fund.get("monthlyDeposit") {
+        None | Some(Value::Null) => 0.0,
+        Some(v) => v.as_f64().filter(|m| m.is_finite() && *m >= 0.0).ok_or("The monthly deposit must be 0 or more.")?,
+    };
     let members: Vec<String> = fund
         .get("members")
         .and_then(Value::as_array)
@@ -89,6 +93,7 @@ pub(crate) fn validate(fund: &Value, known: impl Fn(&str) -> bool, new_id: Strin
         "id": id,
         "name": name,
         "amount": amount,
+        "monthlyDeposit": monthly,
         "members": members,
         "method": method,
         "lookbackDays": lookback,
@@ -147,6 +152,7 @@ fn run_params(fund: &Value, data: &crate::PersistedStore, live: bool) -> Value {
         "members": members,
         "removed": removed,
         "amount": fund.get("amount"),
+        "monthlyDeposit": fund.get("monthlyDeposit").cloned().unwrap_or(json!(0.0)),
         "live": live,
         "liveStartDate": fund.get("liveStartDate"),
         "rule": fund,
@@ -212,6 +218,19 @@ mod tests {
         assert_eq!(saved["lookbackDays"], 180);
         assert_eq!(saved["capPct"], 50.0);
         assert_eq!(saved["kellyFraction"], 0.25);
+        assert_eq!(saved["monthlyDeposit"], 0.0);
+    }
+
+    #[test]
+    fn a_monthly_deposit_is_kept_and_sent_to_the_engine() {
+        let mut f = fund();
+        f["monthlyDeposit"] = json!(100);
+        let saved = check(&f).unwrap();
+        assert_eq!(saved["monthlyDeposit"], 100.0);
+        let data: crate::PersistedStore = serde_json::from_value(json!({ "systems": [] })).unwrap();
+        assert_eq!(run_params(&saved, &data, false)["monthlyDeposit"], 100.0);
+        // A fund saved before deposits existed runs without one.
+        assert_eq!(run_params(&fund(), &data, false)["monthlyDeposit"], 0.0);
     }
 
     #[test]
@@ -230,6 +249,8 @@ mod tests {
             ("capPct", json!(150)),
             ("kellyFraction", json!(0.3)),
             ("liveStartDate", json!("soon")),
+            ("monthlyDeposit", json!(-1)),
+            ("monthlyDeposit", json!("ten")),
         ] {
             let mut bad = fund();
             bad[key] = value.clone();

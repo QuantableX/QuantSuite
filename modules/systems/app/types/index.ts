@@ -142,6 +142,10 @@ export interface RunConfig {
   endDate: string
   /** Live tracking begins here; its end is always today. */
   liveStartDate: string
+  /** Dollars the Backtest and Live Eval start with (default 1,000). Money only: no curve depends on it. */
+  startAmount?: number
+  /** Dollars added on the first bar of every new month (default 0). */
+  monthlyDeposit?: number
   rankingSource: RankingSource
   rankingResolution: RankingResolution
   excludeStablecoins: boolean
@@ -244,6 +248,12 @@ export interface HoldingTrade {
   equityPct: number | null
 }
 
+/** Where a monthly deposit lands, and the part of it left after buying into what the run holds there (1 in cash). */
+export interface MonthStart {
+  time: string | number
+  keep: number
+}
+
 /** The rotation simulated with one trend signal. */
 export interface StrategyRun {
   key: TrendKind
@@ -257,6 +267,10 @@ export interface StrategyRun {
   forcedRotations: string[]
   /** Portfolio mode only: the shares held per bar (null before the first fill). */
   heldWeights?: HeldWeights[]
+  /** Absent from an engine process that predates deposits. */
+  monthStarts?: MonthStart[]
+  /** A fund method's own money, deposits included, from the fund's simulation. */
+  money?: { putIn: number; value: number } | null
 }
 
 /** Portfolio mode: the shares held on a bar, symbol → fraction of equity (USD = cash). */
@@ -276,7 +290,10 @@ export interface BacktestResult extends MarketContext {
   heldAsset: { time: string | number; symbol: string | null }[]
   /** Portfolio mode only: the primary run's shares per bar. */
   heldWeights?: HeldWeights[]
+  /** The primary run's month starts. Absent from an engine process that predates deposits. */
+  monthStarts?: MonthStart[]
   buyAndHold: Record<string, EquityPoint[]>
+  buyAndHoldMonthStarts?: Record<string, MonthStart[]>
   benchmarks: Record<string, EquityPoint[]>
   metricsStrategy: PerformanceMetrics
   metricsBuyAndHold: Record<string, PerformanceMetrics>
@@ -295,6 +312,8 @@ export interface Fund {
   id: string
   name: string
   amount: number
+  /** Dollars added on the first close of every new month; split like the method splits that day. */
+  monthlyDeposit: number
   members: string[]
   method: FundMethod
   lookbackDays: number
@@ -322,6 +341,9 @@ export interface FundDetails {
   live: boolean
   startDate: string
   amount: number
+  /** Absent from an engine process that predates deposits. */
+  monthlyDeposit?: number
+  putIn?: number
   value: number
   cash: number
   cost: number
