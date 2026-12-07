@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** A fund's settings, for a new fund and an existing one. */
 import { useSystemsStore } from '#systems/stores/systems'
-import { useFundsStore, emptyFund } from '#systems/stores/funds'
+import { useFundsStore, emptyFund, backtestWindow } from '#systems/stores/funds'
 import { FUND_LOOKBACKS, FUND_METHODS, FUND_REBALANCES, KELLY_FRACTIONS, money, usesPerformance } from '#systems/utils/funds'
 import type { Fund } from '#systems/types'
 
@@ -14,6 +14,7 @@ function fresh(): Fund {
   if (!props.fund) return emptyFund()
   const copy: Fund = JSON.parse(JSON.stringify(props.fund))
   copy.monthlyDeposit ??= 0  // saved before deposits existed
+  if (!copy.startDate || !copy.endDate) Object.assign(copy, backtestWindow())  // saved before the window existed
   return copy
 }
 const form = ref<Fund>(fresh())
@@ -32,6 +33,7 @@ const listed = computed(() => {
 })
 const method = computed(() => FUND_METHODS.find(m => m.id === form.value.method))
 const fixedTotal = computed(() => known.value.reduce((sum, id) => sum + (Number(form.value.fixedPct[id]) || 0), 0))
+const today = new Date().toISOString().slice(0, 10)
 const equalShare = computed(() => known.value.length ? form.value.amount / known.value.length : 0)
 /** The hint under the fields, as whole sentences in one string: separate template blocks lost the space between them. */
 const hint = computed(() => {
@@ -90,6 +92,8 @@ async function save() {
         <select v-model.number="form.kellyFraction" class="select" :disabled="busy"><option v-for="k in KELLY_FRACTIONS" :key="k.value" :value="k.value">{{ k.label }}</option></select>
       </label>
       <label><span class="label">Live start</span><input v-model="form.liveStartDate" class="input" type="date" :disabled="busy" /></label>
+      <label><span class="label">Backtest start</span><input v-model="form.startDate" class="input" type="date" required :max="form.endDate" :disabled="busy" /></label>
+      <label><span class="label">Backtest end</span><input v-model="form.endDate" class="input" type="date" required :min="form.startDate" :max="today" :disabled="busy" /></label>
       <p class="qs-fund-form__hint">{{ hint }}</p>
     </section>
 

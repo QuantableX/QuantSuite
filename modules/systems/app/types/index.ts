@@ -323,6 +323,17 @@ export interface Fund {
   fixedPct: Record<string, number>
   /** `YYYY-MM-DD`: the Live page holds money from here. */
   liveStartDate: string
+  /** `YYYY-MM-DD`: the Backtest's window. A fund saved before it existed has none: its systems keep their own. */
+  startDate?: string
+  endDate?: string
+}
+
+/** The fund's coins at one close, across all its systems. `heldBy` names the systems; the fund's own cash has none. */
+export interface FundPosition {
+  symbol: string
+  value: number
+  share: number
+  heldBy: string[]
 }
 
 export interface FundCheck {
@@ -344,6 +355,12 @@ export interface FundDetails {
   /** Absent from an engine process that predates deposits. */
   monthlyDeposit?: number
   putIn?: number
+  /** The chosen method's money per close: with deposits, put in, and the same fund without any deposit. */
+  moneyCurve?: { time: string; value: number; putIn: number; without: number }[]
+  /** At the window's last close, largest first. */
+  positions?: FundPosition[]
+  /** Newest first: a row whenever a system's holdings change; shares at the row's first close. */
+  positionsHistory?: { from: string; to: string; shares: Record<string, number> }[]
   value: number
   cash: number
   cost: number

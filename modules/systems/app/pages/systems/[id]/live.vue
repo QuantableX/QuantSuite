@@ -60,7 +60,7 @@ function run() {
       <div v-if="tracking.skippedStrategies?.length" class="qs-live__notice" role="status">
         <p v-for="skipped in tracking.skippedStrategies" :key="skipped.key">{{ skipped.label }}: {{ skipped.reason }}</p>
       </div>
-      <SystemsBacktestResultPanels :result="tracking"
+      <SystemsBacktestResultPanels :result="tracking" :plan="plan"
         :empty-message="tracking.skippedStrategies?.length ? 'The selected strategy could not be evaluated. Check the indicator data shown above.' : 'No confirmed candles to track in this window. Choose an earlier live start day in Settings, or wait for a candle to close.'">
         <template #overview><SystemsLiveOverview :result="result" :plan="plan" /></template>
       </SystemsBacktestResultPanels>

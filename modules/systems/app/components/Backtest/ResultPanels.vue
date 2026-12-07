@@ -1,17 +1,19 @@
 <script setup lang="ts">
 import type { BacktestResult } from '#systems/types'
-import type { MoneyPlan } from '#systems/utils/deposits'
+import { moneySeries, type MoneyPlan } from '#systems/utils/deposits'
 import SystemsBacktestEquityChart from '#systems/components/Backtest/EquityChart.vue'
 import SystemsBacktestMetricsTable from '#systems/components/Backtest/MetricsTable.vue'
 import SystemsBacktestForcedRotations from '#systems/components/Backtest/ForcedRotations.vue'
 
 const props = defineProps<{ result: BacktestResult; emptyMessage?: string; plan?: MoneyPlan }>()
+/** The primary run's money for the chart's Money view. */
+const money = computed(() => props.plan ? moneySeries(props.result.equityStrategy, props.result.monthStarts, props.plan) : null)
 const hasCurve = computed(() => props.result.strategies?.some(run => run.equityStrategy.length) ?? !!props.result.equityStrategy.length)
 </script>
 
 <template>
   <div class="qs-results">
-    <SystemsBacktestEquityChart v-if="hasCurve" :result="result" class="qs-results__chart" />
+    <SystemsBacktestEquityChart v-if="hasCurve" :result="result" :money="money" class="qs-results__chart" />
     <div v-else class="card qs-results__chart qs-results__empty">{{ emptyMessage ?? 'No equity data in this window.' }}</div>
     <div class="qs-results__grid">
       <slot name="overview"><SystemsBacktestMetricsTable :result="result" :plan="plan" /></slot>

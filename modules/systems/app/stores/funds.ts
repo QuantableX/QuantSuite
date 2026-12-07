@@ -30,8 +30,21 @@ export function emptyFund(): Fund {
     capPct: 50,
     kellyFraction: 0.25,
     fixedPct: {},
-    liveStartDate: new Date().toISOString().slice(0, 10),
+    liveStartDate: utcDay(0),
+    ...backtestWindow(),
   }
+}
+
+/** A UTC day `yearsAgo` years back from today, as the engine and the store's checks count days. */
+function utcDay(yearsAgo: number) {
+  const day = new Date()
+  day.setUTCFullYear(day.getUTCFullYear() - yearsAgo)
+  return day.toISOString().slice(0, 10)
+}
+
+/** The default Backtest window, like a new system's: the last three years through today. */
+export function backtestWindow() {
+  return { startDate: utcDay(3), endDate: utcDay(0) }
 }
 
 export const useFundsStore = defineStore('systems/funds', () => {
