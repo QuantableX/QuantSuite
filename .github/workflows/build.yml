@@ -157,7 +157,8 @@ jobs:
   macos-package:
     name: Package macOS universal
     needs: [validate, macos-build]
-    runs-on: macos-15
+    # Packaging is architecture-independent and can use the Intel runner pool.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
@@ -195,8 +196,8 @@ jobs:
         run: |
           app=target/universal-apple-darwin/release/bundle/macos/QuantSuite.app
           executable=$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")
-          lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/$executable"
-          lipo -archs "$app/Contents/MacOS/$executable"
+          lipo "$app/Contents/MacOS/$executable" -verify_arch arm64 x86_64
+          lipo "$app/Contents/MacOS/$executable" -archs
           codesign --verify --strict "$app"
       - uses: actions/upload-artifact@v4
         with:
