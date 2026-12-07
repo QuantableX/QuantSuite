@@ -189,6 +189,103 @@ class Simulation(unittest.TestCase):
         self.assertIsNone(f.next_rebalance(dt.date(2026, 11, 6), "never"))
 
 
+def five_percent_a_month():
+    """One member making 5% in each month, flat on the first close of the next (the deposit day)."""
+    days = pd.to_datetime(["2025-01-01", "2025-01-31", "2025-02-01", "2025-02-28", "2025-03-01", "2025-03-31"])
+    return pd.DataFrame({"m": [1.0, 1.05, 1.05, 1.1025, 1.1025, 1.157625]}, index=days)
+
+
+class Deposits(unittest.TestCase):
+    def test_the_users_savings_plan_example(self):
+        # 1,000$ start, +100$ on the 1st of every month, +5% a month: 1,050 / 1,207.50 / 1,372.88, 1,200 put in.
+        run = f.run_fund(five_percent_a_month(), f.FundRule(method="equal", rebalance="never"), deposit=0.1)
+        value, put_in = run.value * 1000, run.put_in * 1000
+        self.assertAlmostEqual(value["2025-01-31"], 1050.00, places=6)
+        self.assertAlmostEqual(value["2025-02-28"], 1207.50, places=6)
+        self.assertAlmostEqual(value["2025-03-31"], 1372.875, places=6)
+        np.testing.assert_allclose(put_in.to_numpy(), [1000, 1000, 1100, 1100, 1200, 1200], rtol=1e-12)
+        # Deposits buy shares: the fund's own performance is still the member's.
+        np.testing.assert_allclose(run.equity.to_numpy(), five_percent_a_month()["m"].to_numpy(), rtol=0, atol=1e-12)
+
+    def test_no_deposit_changes_nothing(self):
+        frame = curves()
+        for rebalance in f.REBALANCES:
+            for method in ("equal", "sharpe", "kelly"):
+                rule = f.FundRule(method=method, rebalance=rebalance, fee_rate=0.002)
+                plain, zero = f.run_fund(frame, rule), f.run_fund(frame, rule, deposit=0.0)
+                self.assertTrue(plain.equity.equals(zero.equity))
+                self.assertTrue(zero.value.equals(zero.equity))
+                self.assertTrue((zero.put_in == 1.0).all())
+
+    def test_entering_money_pays_the_fee(self):
+        run = f.run_fund(five_percent_a_month(), f.FundRule(method="equal", rebalance="never", fee_rate=0.01), deposit=0.1)
+        # Two deposits of 0.1, 1% of each lost on entry: the cost is counted and missing from the money.
+        self.assertAlmostEqual(run.cost, 0.002, places=12)
+        expected = ((1.05 + 0.099) * 1.05 + 0.099) * 1.05
+        self.assertAlmostEqual(run.value.iloc[-1], expected, places=12)
+        self.assertLess(run.equity.iloc[-1], five_percent_a_month()["m"].iloc[-1])
+
+    def test_a_deposit_is_split_like_the_rule_splits_and_the_rest_stays_cash(self):
+        frame = curves(days=70)
+        rule = f.FundRule(method="fixed", rebalance="never", fixed_pct={"m0": 50, "m1": 20})
+        run = f.run_fund(frame, rule, deposit=0.5)
+        plain = f.run_fund(frame, rule)
+        # 30% of every dollar is cash and stays cash: never put to work, never lost.
+        self.assertAlmostEqual(run.put_in.iloc[-1], 1.0 + 0.5 * 2, places=12)  # Feb 1 and Mar 1
+        cash_plain = plain.value.iloc[-1] * (1 - sum(plain.final_weights.values()))
+        cash_run = run.value.iloc[-1] * (1 - sum(run.final_weights.values()))
+        self.assertAlmostEqual(cash_run - cash_plain, 0.3 * 0.5 * 2, places=9)
+
+    def test_on_a_rebalance_day_the_deposit_goes_in_through_the_rebalance(self):
+        frame = curves(days=120)
+        rule = f.FundRule(method="equal", rebalance="monthly", fee_rate=0.001)
+        run = f.run_fund(frame, rule, deposit=0.2)
+        first = run.rebalances[0]
+        self.assertEqual(first.day, pd.Timestamp("2022-02-01"))
+        # Right after it the fund holds equal parts of everything, the deposit included.
+        parts = list(first.values.values())
+        self.assertAlmostEqual(max(parts), min(parts), places=12)
+        self.assertAlmostEqual(sum(parts) + first.cash, run.value["2022-02-01"], places=12)
+
+    def test_live_deposits_start_after_the_live_day(self):
+        frame = curves(days=200)
+        run = f.run_fund(frame, f.FundRule(rebalance="never"), start=pd.Timestamp("2022-05-20"), deposit=0.1)
+        self.assertEqual(run.put_in.index[0], pd.Timestamp("2022-05-20"))
+        self.assertAlmostEqual(run.put_in.iloc[0], 1.0)
+        self.assertAlmostEqual(run.put_in.iloc[-1], 1.0 + 0.1 * 2, places=12)  # Jun 1 and Jul 1
+
+
+class MonthStartsOfASystem(unittest.TestCase):
+    """What the UI needs to put deposits into a system's own curve: where they land and what is left after the fill."""
+
+    def test_a_deposit_pays_one_fill_in_a_coin_and_none_in_cash(self):
+        from rotation_lab import rpc
+        index = pd.date_range("2025-01-30", periods=35, freq="D", tz="UTC")
+        equity = pd.Series(np.linspace(1, 2, len(index)), index=index)
+        held = pd.Series(["BTC"] * 5 + ["USD"] * 30, index=index)  # in BTC on Feb 1, in USD on Mar 1
+        cost = (1 - 0.001) * (1 - 0.0005)
+        starts = rpc._month_starts(equity, rpc._invested_share(held, None, "USD"), cost)
+        self.assertEqual([s["time"] for s in starts], ["2025-02-01", "2025-03-01"])
+        self.assertAlmostEqual(starts[0]["keep"], cost, places=15)
+        self.assertEqual(starts[1]["keep"], 1.0)
+
+    def test_portfolio_weights_pay_for_the_invested_part_only(self):
+        from rotation_lab import rpc
+        index = pd.date_range("2025-01-31", periods=2, freq="D")
+        equity = pd.Series([1.0, 1.1], index=index)
+        weights = pd.Series([None, {"BTC": 0.25, "ETH": 0.25, "USD": 0.5}], index=index)
+        starts = rpc._month_starts(equity, rpc._invested_share(None, weights, "USD"), 0.99)
+        self.assertEqual(len(starts), 1)
+        self.assertAlmostEqual(starts[0]["keep"], 1 - 0.5 * 0.01, places=15)
+
+    def test_single_asset_cash_is_the_quote_and_a_short_is_a_position(self):
+        from rotation_lab import rpc
+        from rotation_lab.config import RunConfig, SingleAssetConfig
+        cfg = RunConfig(mode="single_asset", single_asset=SingleAssetConfig(pair="ETH/BTC"))
+        share = rpc._invested_share(pd.Series({"a": "BTC", "b": "Short ETH", "c": "ETH"}), None, rpc._cash_symbol(cfg))
+        self.assertEqual([share("a"), share("b"), share("c"), share("missing")], [0.0, 1.0, 1.0, 0.0])
+
+
 class Robustness(unittest.TestCase):
     def test_every_lookback_and_window_is_compared_with_equal(self):
         frame = curves(days=2400, start="2020-01-01")

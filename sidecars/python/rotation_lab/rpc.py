@@ -289,6 +289,43 @@ def _trades_to_dicts(trades: list[HoldingTrade], intraday: bool = False) -> list
     ]
 
 
+def _month_starts(equity: pd.Series, invested, cost_mult: float, intraday: bool = False) -> list[dict[str, Any]]:
+    """Where a monthly deposit lands: the close of the first bar of every new UTC month after the curve's first bar.
+    ``keep`` is the part of a deposit left once it has bought into what is held at that close: ``invested(ts)`` is the
+    share of the money in positions there (0 in cash, 1 all in), and each of those dollars pays one fill. The UI turns
+    a curve and these into money for any start amount and monthly deposit, without running again."""
+
+    series = equity.dropna()
+    out: list[dict[str, Any]] = []
+    previous = None
+    for ts in series.index:
+        day = pd.Timestamp(ts)
+        if previous is not None and (day.year, day.month) != (previous.year, previous.month):
+            out.append({"time": _chart_time(day, intraday), "keep": 1.0 - float(invested(ts)) * (1.0 - cost_mult)})
+        previous = day
+    return out
+
+
+def _invested_share(held: pd.Series | None, weights: pd.Series | None, cash: str):
+    """The share of a run's money in positions at a bar: its portfolio weights, else its one holding."""
+
+    def share(ts) -> float:
+        if weights is not None:
+            value = weights.get(ts)
+            return float(sum(v for k, v in value.items() if str(k) != cash)) if isinstance(value, dict) else 0.0
+        symbol = None if held is None else held.get(ts)
+        if symbol is None or (isinstance(symbol, float) and pd.isna(symbol)):
+            return 0.0
+        return 0.0 if str(symbol) == cash else 1.0
+
+    return share
+
+
+def _cash_symbol(cfg: RunConfig) -> str:
+    """What a run holds when it holds nothing: USD in a rotation, the pair's quote in Single Asset."""
+    return cfg.single_asset.pair.split("/")[-1] if cfg.mode == "single_asset" else USD_SYMBOL
+
+
 def _to_camel(name: str) -> str:
     head, *rest = name.split("_")
     return head + "".join(part.title() for part in rest)
@@ -681,6 +718,8 @@ def _method_backtest(params: dict[str, Any], *, progress_callback=None) -> dict[
 
     result = engine.run(cfg, progress=progress)
     intraday = cfg.bar_cadence.is_intraday
+    cost_mult = (1.0 - cfg.fee_rate) * (1.0 - cfg.slippage_rate)
+    cash = _cash_symbol(cfg)
 
     # Successful strategies only. Scalars still represent the configured
     # primary, and stay empty if that primary could not be evaluated.
@@ -691,6 +730,8 @@ def _method_backtest(params: dict[str, Any], *, progress_callback=None) -> dict[
             "equityStrategy": _series_to_points(run.equity_strategy, intraday),
             "heldAsset": _held_to_points(run.held_asset, intraday),
             "trades": _trades_to_dicts(run.trades, intraday),
+            "monthStarts": _month_starts(run.equity_strategy, _invested_share(run.held_asset, run.weights, cash),
+                                         cost_mult, intraday),
             "metricsStrategy": _metrics_to_dict(run.metrics_strategy),
             "forcedRotations": [d.isoformat() for d in run.forced_rotations],
             **({"heldWeights": _weights_to_points(run.weights, intraday)} if run.weights is not None else {}),
@@ -705,7 +746,11 @@ def _method_backtest(params: dict[str, Any], *, progress_callback=None) -> dict[
         "skippedStrategies": result.skipped_strategies,
         "equityStrategy": _series_to_points(result.equity_strategy, intraday),
         "heldAsset": _held_to_points(result.held_asset, intraday),
+        "monthStarts": _month_starts(result.equity_strategy,
+                                     _invested_share(result.held_asset, result.held_weights, cash), cost_mult, intraday),
         "buyAndHold": {sym: _series_to_points(s, intraday) for sym, s in result.buy_and_hold.items()},
+        "buyAndHoldMonthStarts": {sym: _month_starts(s, lambda _ts: 1.0, cost_mult, intraday)
+                                  for sym, s in result.buy_and_hold.items()},
         "benchmarks": {name: _series_to_points(s, intraday) for name, s in result.benchmarks.items()},
         "metricsStrategy": _metrics_to_dict(result.metrics_strategy),
         "metricsBuyAndHold": {sym: _metrics_to_dict(m) for sym, m in result.metrics_buy_and_hold.items()},
@@ -733,10 +778,13 @@ METHOD_LABELS = {
 #: Member equity by its exact settings: choosing another method, lookback or cap
 #: reruns nothing, and a member whose settings changed runs again.
 _MEMBER_CURVES: dict[str, pd.Series] = {}
+#: A system's own money settings: they change no curve.
+_MONEY_KEYS = ("startAmount", "monthlyDeposit")
 
 
 def _member_curve(raw: dict[str, Any], label: str, progress) -> pd.Series:
-    key = json.dumps({"version": __version__, "config": raw}, sort_keys=True, default=str)
+    curve_raw = {k: v for k, v in raw.items() if k not in _MONEY_KEYS}
+    key = json.dumps({"version": __version__, "config": curve_raw}, sort_keys=True, default=str)
     cached = _MEMBER_CURVES.get(key)
     if cached is not None:
         return cached
@@ -765,7 +813,7 @@ def _fund_rule(raw: dict[str, Any], fee_rate: float, method: str | None = None) 
     )
 
 
-def _fund_run_dict(run: funds.FundRun, method: str) -> dict[str, Any]:
+def _fund_run_dict(run: funds.FundRun, method: str, amount: float) -> dict[str, Any]:
     empty = pd.Series(dtype=float)
     return {
         "key": method,
@@ -773,6 +821,9 @@ def _fund_run_dict(run: funds.FundRun, method: str) -> dict[str, Any]:
         "equityStrategy": _series_to_points(run.equity if len(run.equity) else empty),
         "heldAsset": [],
         "trades": [],
+        # The fund's own simulation puts deposits in, so its money comes from there, not from the curve.
+        "money": {"putIn": amount * float(run.put_in.iloc[-1]), "value": amount * float(run.value.iloc[-1])}
+        if len(run.value) else None,
         "metricsStrategy": _metrics_to_dict(compute_metrics(run.equity)),
         "forcedRotations": [],
     }
@@ -787,6 +838,9 @@ def _method_fund(params: dict[str, Any], *, progress_callback=None) -> dict[str,
     amount = float(params.get("amount") or 0)
     if amount <= 0:
         raise ValueError("A fund needs an amount above 0.")
+    monthly = float(params.get("monthlyDeposit") or 0)
+    if not math.isfinite(monthly) or monthly < 0:
+        raise ValueError("A monthly deposit cannot be below 0.")
     live = bool(params.get("live"))
     today = dt.date.today()
     step = 0.9 / len(members)
@@ -826,10 +880,12 @@ def _method_fund(params: dict[str, Any], *, progress_callback=None) -> dict[str,
 
     # The chosen method first, Equal always beside it, the rest for comparison.
     methods = [chosen] + [m for m in funds.METHODS if m != chosen and (m != "fixed" or rule_raw.get("fixedPct"))]
-    runs = {m: funds.run_fund(frame, _fund_rule(rule_raw, fee_rate, m), start) for m in methods}
+    deposit = monthly / amount
+    runs = {m: funds.run_fund(frame, _fund_rule(rule_raw, fee_rate, m), start, deposit) for m in methods}
     main = runs[chosen]
     rule = _fund_rule(rule_raw, fee_rate)
-    value = amount * float(main.equity.iloc[-1]) if len(main.equity) else amount
+    value = amount * float(main.value.iloc[-1]) if len(main.value) else amount
+    put_in = amount * float(main.put_in.iloc[-1]) if len(main.put_in) else amount
     held = {k: value * main.final_weights.get(k, 0.0) for k in frame.columns}
     target = funds.split_dollars(main.target_weights, value)
     last_day = frame.index[-1].date()
@@ -854,7 +910,7 @@ def _method_fund(params: dict[str, Any], *, progress_callback=None) -> dict[str,
         notes.append(f"Monte Carlo could not run: {exc}")
 
     corr = funds.correlation(frame)
-    strategies = [_fund_run_dict(runs[m], m) for m in methods]
+    strategies = [_fund_run_dict(runs[m], m, amount) for m in methods]
     return {
         **strategies[0],
         "strategies": strategies,
@@ -874,6 +930,8 @@ def _method_fund(params: dict[str, Any], *, progress_callback=None) -> dict[str,
             "live": live,
             "startDate": (start or frame.index[0]).date().isoformat(),
             "amount": amount,
+            "monthlyDeposit": monthly,
+            "putIn": put_in,
             "value": value,
             "cash": value - sum(held.values()),
             "cost": amount * main.cost,
