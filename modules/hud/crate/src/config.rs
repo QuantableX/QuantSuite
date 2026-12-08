@@ -1,5 +1,7 @@
+use serde_json::{Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use thiserror::Error;
 
 /// The standalone app also had a `NoConfigDir` variant, because it resolved the
@@ -10,6 +12,10 @@ use thiserror::Error;
 pub enum ConfigError {
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("{0} is not a JSON object")]
+    NotAnObject(&'static str),
 }
 
 /// `~/.quantsuite/modules/hud/config.json`.
@@ -80,8 +86,37 @@ fn is_json(text: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(text).is_ok()
 }
 
-pub fn save_config(config: &str) -> Result<(), ConfigError> {
-    save_config_to(&get_config_path()?, config)
+/// One writer at a time. Every HUD window runs its own JavaScript, so the
+/// frontend's write queue only ordered one window's saves: two windows that
+/// read the same file each saved over the other's change.
+static WRITE: Mutex<()> = Mutex::new(());
+
+/// Merge `patch`'s top-level keys into the stored config and save it. Each HUD
+/// module keeps its state under its own keys, so a module sends only those;
+/// the read and the write happen under one lock.
+pub fn save_config(patch: &str) -> Result<(), ConfigError> {
+    merge_config_at(&get_config_path()?, patch)
+}
+
+fn merge_config_at(path: &Path, patch: &str) -> Result<(), ConfigError> {
+    let Value::Object(patch) = serde_json::from_str::<Value>(patch)? else {
+        return Err(ConfigError::NotAnObject("the update"));
+    };
+    let _one_writer = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let text = load_config_from(path)?;
+    // A stored file that does not parse (torn, no backup) refuses the write,
+    // as the frontend's JSON.parse did: saving now would replace the user's
+    // whole HUD state with one module's keys.
+    let mut stored = if text.trim().is_empty() {
+        Map::new()
+    } else {
+        match serde_json::from_str::<Value>(&text)? {
+            Value::Object(map) => map,
+            _ => return Err(ConfigError::NotAnObject("the stored config")),
+        }
+    };
+    stored.extend(patch);
+    save_config_to(path, &Value::Object(stored).to_string())
 }
 
 /// Atomic replace with the previous content kept as `.bak`. The frontend
@@ -99,6 +134,7 @@ mod tests {
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("qs-hud-config-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -116,6 +152,56 @@ mod tests {
         assert_eq!(load_config_from(&path).unwrap(), r#"{"todos":[1]}"#);
         fs::write(&path, "").unwrap();
         assert_eq!(load_config_from(&path).unwrap(), r#"{"todos":[1]}"#);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn stored(path: &Path) -> Value {
+        serde_json::from_str(&load_config_from(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_save_merges_its_keys_and_keeps_the_others() {
+        let dir = scratch("merge");
+        let path = dir.join("config.json");
+        merge_config_at(&path, r#"{"_clipboardHistory":[1],"theme":"dark"}"#).unwrap();
+        merge_config_at(&path, r#"{"_todos":["a"],"theme":"light"}"#).unwrap();
+        assert_eq!(
+            stored(&path),
+            serde_json::json!({ "_clipboardHistory": [1], "_todos": ["a"], "theme": "light" })
+        );
+        assert!(merge_config_at(&path, "[1]").is_err(), "an update is an object of keys");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Two HUD windows saving at the same time both keep their change.
+    #[test]
+    fn concurrent_saves_from_several_windows_all_land() {
+        let dir = scratch("concurrent");
+        let path = dir.join("config.json");
+        std::thread::scope(|s| {
+            for window in 0..8 {
+                let path = &path;
+                s.spawn(move || {
+                    for n in 0..10 {
+                        merge_config_at(path, &format!(r#"{{"_w{window}":{n}}}"#)).unwrap();
+                    }
+                });
+            }
+        });
+        let config = stored(&path);
+        for window in 0..8 {
+            assert_eq!(config[format!("_w{window}")], 9, "{config}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_never_replaces_an_unreadable_config() {
+        let dir = scratch("unreadable");
+        let path = dir.join("config.json");
+        fs::write(&path, "not json").unwrap();
+        assert!(merge_config_at(&path, r#"{"theme":"dark"}"#).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "not json");
         let _ = fs::remove_dir_all(&dir);
     }
 
