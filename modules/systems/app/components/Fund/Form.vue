@@ -10,11 +10,15 @@ const emit = defineEmits<{ saved: [fund: Fund]; cancel: [] }>()
 const systems = useSystemsStore()
 const funds = useFundsStore()
 
+/** UTC, as the store checks dates. */
+const today = new Date().toISOString().slice(0, 10)
+
 function fresh(): Fund {
   if (!props.fund) return emptyFund()
   const copy: Fund = JSON.parse(JSON.stringify(props.fund))
   copy.monthlyDeposit ??= 0  // saved before deposits existed
-  if (!copy.startDate || !copy.endDate) Object.assign(copy, backtestWindow())  // saved before the window existed
+  if (!copy.startDate) Object.assign(copy, backtestWindow())  // saved before the window existed
+  copy.endDate ||= today  // no end: through today
   return copy
 }
 const form = ref<Fund>(fresh())
@@ -33,7 +37,6 @@ const listed = computed(() => {
 })
 const method = computed(() => FUND_METHODS.find(m => m.id === form.value.method))
 const fixedTotal = computed(() => known.value.reduce((sum, id) => sum + (Number(form.value.fixedPct[id]) || 0), 0))
-const today = new Date().toISOString().slice(0, 10)
 const equalShare = computed(() => known.value.length ? form.value.amount / known.value.length : 0)
 /** The hint under the fields, as whole sentences in one string: separate template blocks lost the space between them. */
 const hint = computed(() => {
@@ -63,7 +66,9 @@ async function save() {
   busy.value = true
   error.value = null
   try {
-    emit('saved', await funds.save({ ...form.value, members: known.value }))
+    // An end of today is saved as none, so the backtest keeps running through today on later days.
+    const endDate = form.value.endDate && form.value.endDate < today ? form.value.endDate : undefined
+    emit('saved', await funds.save({ ...form.value, endDate, members: known.value }))
   } catch (e) {
     error.value = String(e)
   } finally {
