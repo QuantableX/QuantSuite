@@ -5,6 +5,7 @@ import { mockIPC } from '@tauri-apps/api/mocks'
 import { useFundsStore } from '../modules/finance/app/stores/funds.ts'
 import { usePlanStore } from '../modules/finance/app/stores/plan.ts'
 import { parseFundCents } from '../modules/finance/app/utils/fund-money.ts'
+import { parseCents } from '../modules/finance/app/utils/money.ts'
 import registry from '../modules/registry.generated.json' with { type: 'json' }
 
 function deferred() {
@@ -23,6 +24,14 @@ const fund = (id) => ({ id, name: id, currentValueCents: 15000, netInputCents: 1
 test('exact money parsing accepts locale grouping without truncating invalid amounts', () => {
   for (const [text, expected] of [['0', 0], ['1.234', 123400], ['1,234', 123400], ['1.234,56', 123456], ['1,234.56', 123456], ['1 234,5', 123450], ['0,01', 1], ['90071992547409.91', Number.MAX_SAFE_INTEGER]]) assert.equal(parseFundCents(text), expected, text)
   for (const text of ['', '-1', 'NaN', '1e3', 'abc100', '1.2345', '1,23,45', '1,234.567', '1.', '90071992547409.92']) assert.equal(parseFundCents(text), null, text)
+})
+
+test('plan amounts read a single separator before three digits as thousands', () => {
+  for (const [text, expected] of [['2,500', 250000], ['1.234', 123400], ['12.345', 1234500], ['1,234,567', 123456700],
+    ['1.234,56', 123456], ['1,234.56', 123456], ['12,5', 1250], ['12.50', 1250], ['0.500', 50], ['-2,500', -250000], ['250', 25000]]) {
+    assert.equal(parseCents(text), expected, text)
+  }
+  for (const text of ['', 'abc']) assert.equal(parseCents(text), null, text)
 })
 
 test('a slower refresh cannot overwrite a newer fund snapshot or selection', async () => {

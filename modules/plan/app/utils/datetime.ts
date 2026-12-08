@@ -169,7 +169,20 @@ export function daySegment(
  * otherwise loop until the tab dies.
  */
 export function spannedDayKeys(occ: OccurrenceTimes, limit = 400): string[] {
-  if (!occ.startsAt) return [toKey(occurrenceStart(occ))]
+  if (!occ.startsAt) {
+    // All day: every date from the first to the last, both included.
+    if (!occ.startsOn) return []
+    const last = (occ.endsOn ?? occ.startsOn).slice(0, 10)
+    const keys: string[] = []
+    let day = fromKey(occ.startsOn)
+    for (let i = 0; i < limit; i++) {
+      const key = toKey(day)
+      keys.push(key)
+      if (key >= last) break
+      day = addDays(day, 1)
+    }
+    return keys
+  }
   const end = occurrenceEnd(occ)
   const keys: string[] = []
   let day = startOfDay(occurrenceStart(occ))
@@ -180,6 +193,73 @@ export function spannedDayKeys(occ: OccurrenceTimes, limit = 400): string[] {
     day = next
   }
   return keys
+}
+
+/**
+ * `base` moved by the wall-clock distance from `from` to `to`: the same number
+ * of calendar days and the same number of minutes on the clock, so 09:00 in
+ * winter moved like 09:00 → 10:00 in summer lands on 10:00, not 09:00.
+ */
+export function shiftWallClock(base: Date, from: Date, to: Date): Date {
+  const days = Math.round((startOfDay(to).getTime() - startOfDay(from).getTime()) / 86_400_000)
+  const out = addDays(base, days)
+  out.setMinutes(out.getMinutes() + minutesSinceMidnight(to) - minutesSinceMidnight(from))
+  return out
+}
+
+/** The when-fields of an event patch. */
+export interface WhenPatch {
+  isAllDay?: boolean
+  startsAt?: string | null
+  endsAt?: string | null
+  startsOn?: string | null
+  endsOn?: string | null
+}
+
+/**
+ * Turn a change made on ONE instance of a series into the change of the series
+ * itself — the "All events" answer.
+ *
+ * The instance moved by some days and minutes; the series start moves by the
+ * same, instead of jumping to the instance that was clicked (which dropped
+ * every earlier instance). The length is the instance's new length. A start
+ * that ends up where the series already starts is left out, so a change of
+ * only the end keeps the series' exceptions. A patch without when-fields
+ * passes through untouched.
+ */
+export function seriesWhenPatch<P extends WhenPatch>(
+  series: OccurrenceTimes & { isAllDay: boolean },
+  occ: OccurrenceTimes & { isAllDay: boolean },
+  patch: P,
+): P {
+  const touched = (['isAllDay', 'startsAt', 'endsAt', 'startsOn', 'endsOn'] as const).some(
+    (key) => patch[key] !== undefined,
+  )
+  if (!touched) return patch
+
+  const allDay = patch.isAllDay ?? occ.isAllDay
+  const now: OccurrenceTimes = allDay
+    ? { startsAt: null, endsAt: null, startsOn: patch.startsOn ?? occ.startsOn, endsOn: patch.endsOn ?? occ.endsOn }
+    : { startsAt: patch.startsAt ?? occ.startsAt, endsAt: patch.endsAt ?? occ.endsAt, startsOn: null, endsOn: null }
+  const start = occurrenceStart(now)
+  const moved = shiftWallClock(occurrenceStart(series), occurrenceStart(occ), start)
+  const next: WhenPatch = { ...patch }
+
+  if (allDay) {
+    const first = startOfDay(moved)
+    const span = Math.round((startOfDay(occurrenceEnd(now)).getTime() - start.getTime()) / 86_400_000)
+    next.startsOn = toKey(first)
+    next.endsOn = toKey(addDays(first, Math.max(0, span)))
+    if (series.isAllDay && series.startsOn?.slice(0, 10) === next.startsOn) delete next.startsOn
+  } else {
+    const length = Math.max(0, occurrenceEnd(now).getTime() - start.getTime())
+    next.startsAt = moved.toISOString()
+    next.endsAt = new Date(moved.getTime() + length).toISOString()
+    if (!series.isAllDay && series.startsAt && new Date(series.startsAt).getTime() === moved.getTime()) {
+      delete next.startsAt
+    }
+  }
+  return next as P
 }
 
 /** The browser's IANA zone, for stamping newly created events. */

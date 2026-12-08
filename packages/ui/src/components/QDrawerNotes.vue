@@ -6,7 +6,7 @@
  * This surface is browse + capture; heavier editing belongs to the modules.
  */
 import { onMounted, onUnmounted, ref, watch } from 'vue'
-import { dataplaneId, notesStore, type NoteSection } from '@quantsuite/core'
+import { dataplaneId, mergeNoteSections, notesStore, type NoteSection } from '@quantsuite/core'
 
 const props = defineProps<{
   /** Bumped by the drawer for quick capture: create a note, focus the title. */
@@ -17,6 +17,13 @@ const sections = ref<NoteSection[]>([])
 const titleInput = ref<HTMLInputElement | null>(null)
 const selected = ref<{ sectionId: string; noteId: string } | null>(null)
 const loaded = ref(false)
+/** Set when the document could not be read: editing is off until it arrives,
+ * or the first edit would replace everybody's notes with this empty list. */
+const loadError = ref('')
+/** The document as last seen from the store — what a merge measures this
+ * window's own edits against. */
+let base: NoteSection[] = []
+const clone = (value: NoteSection[]) => JSON.parse(JSON.stringify(value)) as NoteSection[]
 
 const selectedNote = () => {
   if (!selected.value) return null
@@ -28,11 +35,16 @@ const selectedNote = () => {
 }
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null
+/** Saves one at a time, in order: a save after a merge has to land after the
+ * one it corrects. */
+let saving: Promise<unknown> = Promise.resolve()
 function persist() {
+  if (!loaded.value || loadError.value) return
   if (saveTimer) clearTimeout(saveTimer)
   saveTimer = setTimeout(() => {
     saveTimer = null
-    void notesStore.save(JSON.parse(JSON.stringify(sections.value)))
+    const doc = clone(sections.value)
+    saving = saving.then(() => notesStore.save(doc)).catch((e) => console.warn('Save notes:', e))
   }, 250)
 }
 
@@ -63,6 +75,7 @@ function deleteSection(sectionId: string) {
 
 /** Quick capture (E5): a fresh note in the first section, title focused. */
 async function captureNote() {
+  if (!loaded.value || loadError.value) return
   if (!sections.value.length) addSection()
   const s = sections.value[0]!
   const note = { id: dataplaneId(), title: '', content: '' }
@@ -76,7 +89,9 @@ async function captureNote() {
 watch(
   () => props.capture,
   (tick) => {
-    if (tick) void captureNote()
+    // Before the load lands the mount below captures; this would add a note
+    // to a list about to be replaced.
+    if (tick && loaded.value) void captureNote()
   }
 )
 
@@ -84,16 +99,27 @@ let off: (() => void) | undefined
 let disposed = false
 
 onMounted(async () => {
-  sections.value = (await notesStore.load().catch(() => null)) ?? []
+  try {
+    sections.value = (await notesStore.load()) ?? []
+    base = clone(sections.value)
+  } catch (e) {
+    loadError.value = String(e)
+  }
   loaded.value = true
   // A tab switch unmounts this inside the load above — the unmount hook then
   // ran with `off` still undefined and the subscription outlived the tab.
   const stop = notesStore.onChange((next) => {
-    // The store echoes this window's own save too. While a save is still
-    // pending, local state is the newer one — adopting the echo would drop
-    // every keystroke typed since it went out, and then persist the rollback.
-    if (saveTimer) return
-    if (JSON.stringify(next) !== JSON.stringify(sections.value)) sections.value = next
+    // The document arrived after all: editing is safe again.
+    loadError.value = ''
+    // The store echoes this window's own saves too, and the HUD saves the
+    // whole document: merge note by note against what was last seen, so
+    // neither keystrokes not yet saved here nor the other side's change is lost.
+    const merged = mergeNoteSections(base, sections.value, next)
+    base = clone(next)
+    if (JSON.stringify(merged) !== JSON.stringify(sections.value)) sections.value = merged
+    // Edits from here the incoming document lacks — a save on its way may
+    // have been overtaken — are saved (again).
+    if (JSON.stringify(merged) !== JSON.stringify(next)) persist()
   })
   if (disposed) stop()
   else off = stop
@@ -108,7 +134,11 @@ onUnmounted(() => {
 
 <template>
   <div class="dnw">
-    <aside class="dnw-list">
+    <p v-if="loadError" class="dnw-empty">
+      The shared notes could not be loaded ({{ loadError }}). Editing is off so they are not replaced — reopen
+      the tab to try again.
+    </p>
+    <aside v-else class="dnw-list">
       <div v-for="s in sections" :key="s.id" class="dnw-section">
         <div class="dnw-section-head">
           <input v-model="s.name" class="dnw-section-name" @change="persist" />
@@ -129,7 +159,7 @@ onUnmounted(() => {
       <button class="dnw-add" @click="addSection">+ Section</button>
     </aside>
 
-    <div class="dnw-editor">
+    <div v-if="!loadError" class="dnw-editor">
       <template v-if="selectedNote()">
         <input
           ref="titleInput"

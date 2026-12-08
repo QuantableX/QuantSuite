@@ -32,7 +32,8 @@ export function formatCompact(cents: number, locale?: string): string {
  *
  * Accepts both separators (`1.234,56` and `1,234.56`) by treating the LAST
  * separator as the decimal point and dropping the rest as grouping — which is
- * what a person typing either convention means. Returns `null` for anything
+ * what a person typing either convention means. Exactly three digits after
+ * the last separator group thousands ("2,500" is 2,500.00). Returns `null` for anything
  * it cannot read, so a caller can refuse rather than store a silent zero.
  *
  * Rounding happens once, here, on a value that has been a string until now —
@@ -54,8 +55,12 @@ export function parseCents(raw: string): number | null {
   let fraction = ''
   if (decimalAt !== -1) {
     const tail = digitsOnly.slice(decimalAt + 1)
-    // Three digits after the last separator is grouping, not cents: "1.234".
-    if (tail.length !== 3 || digitsOnly.split(/[.,]/).length === 2) {
+    const head = digitsOnly.slice(0, decimalAt)
+    // Three digits after the last separator is grouping, not cents: "1.234",
+    // "2,500", "1,234,567". A lone separator behind a zero ("0.500") cannot
+    // group anything, so that one stays a decimal point.
+    const grouping = tail.length === 3 && (/[.,]/.test(head) || /^[1-9]\d{0,2}$/.test(head))
+    if (!grouping) {
       whole = digitsOnly.slice(0, decimalAt)
       fraction = tail
     }

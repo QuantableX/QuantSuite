@@ -681,6 +681,22 @@ fn restore_note(id: String, state: State<'_, AppState>, app: AppHandle) -> Resul
 fn set_archived(state: &State<'_, AppState>, id: &str, archived: bool) -> Result<(), String> {
     let arc = db(state);
     let conn = arc.lock().map_err(|e| format!("Lock db: {e}"))?;
+    set_archived_in(&conn, id, archived)
+}
+
+/// Restoring a note whose parent is still in the trash moves it to the root:
+/// `parent_id` cascades on delete, so "Empty trash" would otherwise delete the
+/// restored note together with its archived parent.
+fn set_archived_in(conn: &Connection, id: &str, archived: bool) -> Result<(), String> {
+    if !archived {
+        conn.execute(
+            "UPDATE notes SET parent_id = NULL
+              WHERE id = ?1
+                AND parent_id IN (SELECT id FROM notes WHERE is_archived = 1)",
+            params![id],
+        )
+        .map_err(|e| format!("Detach restored note: {e}"))?;
+    }
     conn.execute(
         "WITH RECURSIVE subtree(id) AS (
              SELECT ?1
@@ -1075,8 +1091,16 @@ fn sync_search_index(conn: &Connection) -> Result<(), String> {
 /// A window of the body around the first match, so a hit reads as a sentence
 /// rather than as the first 120 characters of the note.
 fn snippet_around(body: &str, needle: &str) -> String {
-    let lower = body.to_lowercase();
-    let Some(at) = lower.find(needle) else {
+    // Lowercasing can change a character's byte length (ẞ, İ, K), so a byte
+    // offset in the lowercased text is no offset in the original. Lowercase
+    // char by char and remember where each lowercased byte came from.
+    let mut lower = String::with_capacity(body.len());
+    let mut origin: Vec<usize> = Vec::with_capacity(body.len());
+    for (i, c) in body.char_indices() {
+        lower.extend(c.to_lowercase());
+        origin.resize(lower.len(), i);
+    }
+    let Some(at) = lower.find(needle).map(|found| origin[found]) else {
         return body.chars().take(120).collect();
     };
     let start = body[..at].char_indices().rev().nth(40).map(|(i, _)| i).unwrap_or(0);
@@ -1283,4 +1307,66 @@ pub fn init() -> TauriPlugin<Wry> {
             backup_database,
         ]))
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snippet_survives_lowercasing_that_changes_byte_lengths() {
+        // ẞ (3 bytes) lowercases to ß (2 bytes), İ (2 bytes) to i̇ (3 bytes):
+        // the match offset in the lowercased text is no offset in the original.
+        let body = format!("{} STRAẞE İSTANBUL Kelvin {}", "x".repeat(60), "y".repeat(200));
+        let snippet = snippet_around(&body, "kelvin");
+        assert!(snippet.contains("Kelvin"), "{snippet}");
+        let snippet = snippet_around(&body, "straße");
+        assert!(snippet.contains("STRAẞE"), "{snippet}");
+        let snippet = snippet_around(&body, "stanbul");
+        assert!(snippet.contains("STANBUL"), "{snippet}");
+        let body = "İİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİ needle".to_string();
+        let snippet = snippet_around(&body, "needle");
+        assert!(snippet.ends_with("needle"), "{snippet}");
+        // ẞ shrinks: the lowercased offset lands inside the second ẞ.
+        assert_eq!(snippet_around("ẞẞ needle", "needle"), "ẞẞ needle");
+    }
+
+    fn insert_note(conn: &Connection, id: &str, parent: Option<&str>) {
+        conn.execute(
+            "INSERT INTO notes (id, parent_id, title, created_at, updated_at) VALUES (?1, ?2, ?1, 'now', 'now')",
+            params![id, parent],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn restoring_a_child_of_a_trashed_parent_survives_empty_trash() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+        init_schema(&conn).unwrap();
+        insert_note(&conn, "parent", None);
+        insert_note(&conn, "child", Some("parent"));
+        insert_note(&conn, "grandchild", Some("child"));
+        insert_note(&conn, "live", None);
+        insert_note(&conn, "kept", Some("live"));
+
+        set_archived_in(&conn, "parent", true).unwrap();
+        set_archived_in(&conn, "child", false).unwrap();
+        let parent: Option<String> =
+            conn.query_row("SELECT parent_id FROM notes WHERE id = 'child'", [], |r| r.get(0)).unwrap();
+        assert_eq!(parent, None, "a restored note under a trashed parent moves to the root");
+        let grandparent: Option<String> =
+            conn.query_row("SELECT parent_id FROM notes WHERE id = 'grandchild'", [], |r| r.get(0)).unwrap();
+        assert_eq!(grandparent.as_deref(), Some("child"), "its own subtree stays attached");
+
+        conn.execute("DELETE FROM notes WHERE is_archived = 1", []).unwrap();
+        let left: Vec<String> = conn
+            .prepare("SELECT id FROM notes ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(left, vec!["child", "grandchild", "kept", "live"]);
+    }
 }

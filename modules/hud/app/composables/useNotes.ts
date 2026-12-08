@@ -1,4 +1,4 @@
-import { notesStore, type NoteSection, type QuickNote } from "@quantsuite/core";
+import { mergeNoteSections, notesStore, type NoteSection, type QuickNote } from "@quantsuite/core";
 
 /**
  * v2 (PLAN-V2 E3): these are the **suite's** notes now. The document lives in
@@ -16,21 +16,44 @@ function generateId(): string {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 }
 
+function clone(value: Section[]): Section[] {
+  return JSON.parse(JSON.stringify(value));
+}
+
 export function useNotes() {
   const sections = ref<Section[]>([]);
+  /** Set when the shared document could not be read. Editing is off until it
+   * arrives: an edit of this empty list would replace everybody's notes. */
+  const loadError = ref("");
+  const loaded = ref(false);
+  /** The document as last seen from the store — what a merge measures this
+   * window's own edits against. */
+  let base: Section[] = [];
+  /** Saves one at a time, in order: a save after a merge has to land after
+   * the one it corrects. */
+  let saving: Promise<unknown> = Promise.resolve();
 
   // --- Persistence ---
 
   async function loadNotes() {
+    let shared: Section[] | null;
     try {
-      const shared = await notesStore.load();
-      if (shared) {
-        sections.value = shared;
-        return;
-      }
+      shared = await notesStore.load();
+    } catch (e) {
+      console.warn("Failed to load notes:", e);
+      loadError.value = String(e);
+      return;
+    }
+    loaded.value = true;
+    if (shared) {
+      sections.value = shared;
+      base = clone(shared);
+      return;
+    }
 
-      // Shared store empty — one-time copy-import of the pre-E3 data. The
-      // source keys stay where they are (standing rule: copy, never move).
+    // Shared store empty — one-time copy-import of the pre-E3 data. The
+    // source keys stay where they are (standing rule: copy, never move).
+    try {
       let legacy: Section[] | null = null;
       if (typeof window !== "undefined" && (window as any).__TAURI__) {
         const { invoke } = await import("@tauri-apps/api/core");
@@ -42,19 +65,20 @@ export function useNotes() {
       }
       if (legacy) {
         sections.value = legacy;
-        await notesStore.save(legacy);
+        await saveNotes();
       }
     } catch (e) {
-      console.warn("Failed to load notes:", e);
+      console.warn("Failed to import the earlier notes:", e);
     }
   }
 
   async function saveNotes() {
-    try {
-      await notesStore.save(JSON.parse(JSON.stringify(sections.value)));
-    } catch (e) {
-      console.warn("Failed to save notes:", e);
-    }
+    if (!loaded.value || loadError.value) return;
+    const doc = clone(sections.value);
+    saving = saving
+      .then(() => notesStore.save(doc))
+      .catch((e) => console.warn("Failed to save notes:", e));
+    await saving;
   }
 
   // --- Section CRUD ---
@@ -260,12 +284,20 @@ export function useNotes() {
 
   onMounted(async () => {
     await loadNotes();
-    // Another window saved (the drawer, or a second overlay). Our own save
-    // echoes back too — the equality check keeps it from clobbering state.
+    // Another window saved (the drawer, or a second overlay), or our own
+    // save echoes back. Merge note by note against what was last seen, so a
+    // draft typed here and their change both survive.
     const cleanup = notesStore.onChange((next) => {
-      if (JSON.stringify(next) !== JSON.stringify(sections.value)) {
-        sections.value = next;
+      loadError.value = "";
+      loaded.value = true;
+      const merged = mergeNoteSections(base, sections.value, next);
+      base = clone(next);
+      if (JSON.stringify(merged) !== JSON.stringify(sections.value)) {
+        sections.value = merged;
       }
+      // Edits from here the incoming document lacks — a save on its way may
+      // have been overtaken — are saved (again).
+      if (JSON.stringify(merged) !== JSON.stringify(next)) saveNotes();
     });
     // loadNotes can outlast the component — unregister right away then
     if (_unmounted) cleanup();
@@ -280,6 +312,7 @@ export function useNotes() {
 
   return {
     sections,
+    loadError,
     addSection,
     renameSection,
     deleteSection,
