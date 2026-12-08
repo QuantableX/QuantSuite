@@ -150,8 +150,19 @@ impl ManualSettings {
     }
 
     /// The fields whose change disarms Live.
-    fn arming_key(&self) -> (ExecMode, Option<String>, String, String, u64) {
-        (self.mode, self.exchange_id.clone(), self.market.clone(), self.capital.kind.clone(), self.capital.value.to_bits())
+    #[allow(clippy::type_complexity)]
+    fn arming_key(&self) -> (ExecMode, Option<String>, String, String, u64, u64, Option<u64>, Option<u64>) {
+        // Leverage and the guards' limits too: raising one must not keep a system armed.
+        (
+            self.mode,
+            self.exchange_id.clone(),
+            self.market.clone(),
+            self.capital.kind.clone(),
+            self.capital.value.to_bits(),
+            self.leverage.to_bits(),
+            self.max_order_value.map(f64::to_bits),
+            self.daily_turnover_cap.map(f64::to_bits),
+        )
     }
 }
 
@@ -325,7 +336,10 @@ pub fn window_end(close: NaiveDate, run_time: NaiveTime, retry_hours: u32) -> Da
 /// the day is skipped (§2.3 "If the suite was off at run time").
 pub fn current_close(now: DateTime<Utc>, run_time: NaiveTime, retry_hours: u32) -> Option<NaiveDate> {
     let today = now.date_naive();
-    (due_at(today, run_time) <= now && now < window_end(today, run_time, retry_hours)).then_some(today)
+    // Yesterday's too: a run time late in the day (23:45) has its window reach past midnight.
+    [today, today - ChronoDuration::days(1)]
+        .into_iter()
+        .find(|day| due_at(*day, run_time) <= now && now < window_end(*day, run_time, retry_hours))
 }
 
 /// The next due time strictly after `now`.
@@ -345,6 +359,23 @@ pub fn run_id(system_id: &str, close: NaiveDate) -> String {
 
 pub fn owner(system_id: &str) -> String {
     format!("system:{system_id}")
+}
+
+/// Whom a system trades as in a mode: live under `system:<id>`, paper under `paper:system:<id>`. Paper never touches
+/// the live books, so a week of paper cannot make the first live run claim coins on the account as its own.
+pub fn owner_in(system_id: &str, mode: ExecMode) -> String {
+    match mode {
+        ExecMode::Paper => format!("paper:{}", owner(system_id)),
+        _ => owner(system_id),
+    }
+}
+
+/// A run id per mode: a paper run and a live run on the same close never share one record.
+pub fn run_id_in(system_id: &str, mode: ExecMode, close: NaiveDate) -> String {
+    match mode {
+        ExecMode::Paper => format!("manual-paper-{system_id}-{close}"),
+        _ => run_id(system_id, close),
+    }
 }
 
 // ── the signal ──────────────────────────────────────────────────────────────
@@ -880,8 +911,21 @@ pub fn attempt(app: &AppHandle<Wry>, system_id: &str, close: NaiveDate) -> Resul
     let public = crate::venues::public(&provider, testnet, market)?;
     let venue_market = VenueMarket { provider: &provider, testnet, market, quote };
     let window = window_end(close, rt, settings.retry_hours);
+    let me = owner_in(system_id, settings.mode);
+    if market == MarketType::Perp {
+        // The cap may have been lowered in Settings since the system was armed.
+        let cap = state.settings.lock().map(|s| s.perp_max_leverage).unwrap_or(crate::settings::DEFAULT_PERP_MAX_LEVERAGE);
+        check_leverage(settings.leverage, cap)?;
+    }
+    {
+        // Paper books under the live name (before paper had its own) move to the paper name before the first live run.
+        let db = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
+        if !has_live_day(&db, system_id)? {
+            move_books(&db, &exchange_id, &owner(system_id), &owner_in(system_id, ExecMode::Paper))?;
+        }
+    }
     let Some(Decision { target, mut notes, mut reference_prices, fresh, signal }) =
-        decide(app, system_id, &owner(system_id), close, window, &venue_market, public.as_ref())?
+        decide(app, system_id, &me, close, window, &venue_market, public.as_ref())?
     else {
         return Ok(None);
     };
@@ -891,8 +935,8 @@ pub fn attempt(app: &AppHandle<Wry>, system_id: &str, close: NaiveDate) -> Resul
     }
     let (initial_capital, initial_holdings) = starting_capital(&settings, account.as_deref(), quote)?;
     let req = RunRequest {
-        run_id: run_id(system_id, close),
-        owner: owner(system_id),
+        run_id: run_id_in(system_id, settings.mode, close),
+        owner: me.clone(),
         exchange_id: exchange_id.clone(),
         mode: if live { Mode::Live } else { Mode::Paper },
         quote: quote.into(),
@@ -919,7 +963,10 @@ pub fn attempt(app: &AppHandle<Wry>, system_id: &str, close: NaiveDate) -> Resul
                 &exchange_id,
                 settings.paper_fee_pct / 100.0,
                 settings.paper_slippage_pct / 100.0,
-            );
+            )
+            .with_leverage(req.leverage);
+            // A paper account kept under the live name before paper had its own.
+            paper.absorb(&owner(system_id))?;
             if let Some(capital) = req.initial_capital {
                 paper.fund_if_empty(quote, capital)?;
             }
@@ -1070,7 +1117,7 @@ fn attempt_fund(app: &AppHandle<Wry>, row_id: &str, close: NaiveDate) -> Result<
     let Some(row) = row.filter(|r| r.settings.mode != ExecMode::Off) else { return Ok(None) };
     let settings = row.settings.clone();
     let exchange_id = settings.exchange_id.clone().ok_or("no account chosen")?;
-    let day_id = |row: &str| run_id(row, close);
+    let day_id = |row: &str| run_id_in(row, settings.mode, close);
     if let Some(done) = store.load_run(&day_id(row_id))?.filter(|r| r.status.is_final()) {
         return Ok(Some(done));
     }
@@ -1499,7 +1546,25 @@ fn unfinished_runs(conn: &Connection, exchange_id: &str, pool: &str) -> Result<b
     .map_err(|e| e.to_string())
 }
 
-/// Whether a fund has had a live day.
+/// A book moved to another owner on an account (when that owner has none yet; otherwise the old one goes).
+fn move_books(conn: &Connection, exchange_id: &str, from: &str, to: &str) -> Result<(), String> {
+    let count = |o: &str| -> Result<i64, String> {
+        conn.query_row("SELECT COUNT(*) FROM execution_holdings WHERE exchange_id = ?1 AND owner = ?2", params![exchange_id, o], |r| r.get(0))
+            .map_err(|e| e.to_string())
+    };
+    if count(from)? == 0 {
+        return Ok(());
+    }
+    if count(to)? == 0 {
+        conn.execute("UPDATE execution_holdings SET owner = ?3 WHERE exchange_id = ?1 AND owner = ?2", params![exchange_id, from, to])
+    } else {
+        conn.execute("DELETE FROM execution_holdings WHERE exchange_id = ?1 AND owner = ?2", params![exchange_id, from])
+    }
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// Whether a system or fund has had a live run (day).
 fn has_live_day(conn: &Connection, row_id: &str) -> Result<bool, String> {
     conn.query_row("SELECT EXISTS(SELECT 1 FROM execution_runs WHERE owner = ?1 AND mode = 'live')", params![owner(row_id)], |r| r.get(0))
         .map_err(|e| e.to_string())
@@ -1775,7 +1840,7 @@ pub fn start(app: AppHandle<Wry>) {
                     let Ok(rt) = parse_run_time(&row.settings.run_time) else { continue };
                     next = next.min(next_due(now, rt));
                     let Some(close) = current_close(now, rt, row.settings.retry_hours) else { continue };
-                    let id = run_id(&row.system_id, close);
+                    let id = run_id_in(&row.system_id, row.settings.mode, close);
                     let done = {
                         let state = app.state::<AppState>();
                         let db = state.db.lock().map(|db| finished(&db, &id));
@@ -1857,8 +1922,8 @@ pub struct ManualView {
 
 fn paper_runs_done(conn: &Connection, system_id: &str) -> i64 {
     conn.query_row(
-        "SELECT COUNT(*) FROM execution_runs WHERE owner = ?1 AND mode = 'paper' AND status = 'done'",
-        params![owner(system_id)],
+        "SELECT COUNT(*) FROM execution_runs WHERE owner IN (?1, ?2) AND mode = 'paper' AND status = 'done'",
+        params![owner(system_id), owner_in(system_id, ExecMode::Paper)],
         |r| r.get(0),
     )
     .unwrap_or(0)
@@ -2090,10 +2155,10 @@ pub(crate) fn manual_execution_runs(
     let ids: Vec<String> = {
         let db = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
         let mut stmt = db
-            .prepare("SELECT id FROM execution_runs WHERE owner = ?1 ORDER BY started_at DESC LIMIT ?2")
+            .prepare("SELECT id FROM execution_runs WHERE owner IN (?1, ?3) ORDER BY started_at DESC LIMIT ?2")
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map(params![owner(&system_id), limit.unwrap_or(60).min(500)], |r| r.get(0))
+            .query_map(params![owner(&system_id), limit.unwrap_or(60).min(500), owner_in(&system_id, ExecMode::Paper)], |r| r.get(0))
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())?
     };
@@ -2163,6 +2228,43 @@ pub(crate) async fn manual_execution_coverage(system_id: String, exchange_id: St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_run_time_keeps_its_window_past_midnight() {
+        let at = |s: &str| Utc.from_utc_datetime(&chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap());
+        let rt = parse_run_time("23:45").unwrap();
+        let d = |s: &str| NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        assert_eq!(current_close(at("2026-12-08 23:50"), rt, 6), Some(d("2026-12-08")));
+        // The window of the 8th's run ends at 00:15 on the 9th.
+        assert_eq!(current_close(at("2026-12-09 00:05"), rt, 6), Some(d("2026-12-08")));
+        assert_eq!(current_close(at("2026-12-09 00:20"), rt, 6), None);
+        // An early run time is unchanged.
+        let early = parse_run_time("00:15").unwrap();
+        assert_eq!(current_close(at("2026-12-09 03:00"), early, 6), Some(d("2026-12-09")));
+        assert_eq!(current_close(at("2026-12-09 07:00"), early, 6), None);
+    }
+
+    #[test]
+    fn paper_and_live_never_share_books_or_runs() {
+        let d = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+        assert_eq!(owner_in("lces", ExecMode::Live), "system:lces");
+        assert_eq!(owner_in("lces", ExecMode::Paper), "paper:system:lces");
+        assert_eq!(run_id_in("lces", ExecMode::Live, d), "manual-lces-2026-12-08");
+        assert_eq!(run_id_in("lces", ExecMode::Paper, d), "manual-paper-lces-2026-12-08");
+    }
+
+    #[test]
+    fn leverage_and_the_guards_limits_are_part_of_what_arming_covers() {
+        let armed = ManualSettings { market: "perp".into(), leverage: 1.0, ..ManualSettings::default() };
+        for changed in [
+            ManualSettings { leverage: 5.0, ..armed.clone() },
+            ManualSettings { max_order_value: Some(10_000.0), ..armed.clone() },
+            ManualSettings { daily_turnover_cap: Some(50_000.0), ..armed.clone() },
+        ] {
+            assert_ne!(changed.arming_key(), armed.arming_key());
+        }
+        assert_eq!(ManualSettings { run_time: "01:00".into(), ..armed.clone() }.arming_key(), armed.arming_key());
+    }
 
     #[test]
     fn a_batch_trades_with_the_strictest_limits_of_its_funds() {

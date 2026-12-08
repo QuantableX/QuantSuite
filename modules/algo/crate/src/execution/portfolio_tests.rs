@@ -40,6 +40,10 @@ pub(super) struct MockSpot<'a> {
     /// "Stop all trading" is turned on right after the n-th order.
     kill_after: Option<(usize, &'a Mutex<Connection>)>,
     perp: bool,
+    /// The n-th `place` fails before the venue sees it: an error, nothing filled, nothing to find.
+    drop_send_on: Option<usize>,
+    /// The n-th `place` stays open on the venue: nothing filled yet, found as Open when asked.
+    open_on: Option<usize>,
 }
 
 impl<'a> MockSpot<'a> {
@@ -56,6 +60,8 @@ impl<'a> MockSpot<'a> {
             query_failures: Mutex::new(0),
             kill_after: None,
             perp: false,
+            drop_send_on: None,
+            open_on: None,
         };
         for (base, mid, size) in [("BTC", 100_000.0, 2.0), ("ETH", 4_000.0, 50.0), ("SOL", 200.0, 1_000.0)] {
             let i = inst(base, "USDT", 0.01, 0.00001);
@@ -114,6 +120,14 @@ impl ExecutionVenue for MockSpot<'_> {
             placed.push((o.client_order_id.clone(), o.side, symbol.clone()));
             placed.len()
         };
+        if self.drop_send_on == Some(n) {
+            return Err("connection reset before the venue answered".into());
+        }
+        if self.open_on == Some(n) {
+            let open = OrderReport::empty(&o.client_order_id, OrderStatus::Open, "accepted, not settled yet");
+            self.orders.lock().unwrap().insert(o.client_order_id.clone(), open.clone());
+            return Ok(open);
+        }
         if self.refuse.lock().unwrap().contains(&symbol) {
             return Ok(OrderReport::empty(&o.client_order_id, OrderStatus::Rejected, "this pair is in reduce-only mode"));
         }
@@ -535,4 +549,85 @@ fn the_backtest_charges_a_several_leg_move_no_less_fee_than_the_legs_pay() {
     // book's half-spread on the 10,000$ moved, nothing more.
     let spread = rec.cost - rec.fees;
     assert!(spread > 0.0 && spread < 10_000.0 * BOOK_HALF_SPREAD * 2.0, "spread cost {spread}");
+}
+
+/// A single-pick run (`Target::Hold`) for the trading review tests.
+fn hold(run_id: &str, asset: &str, exchange: &str, prices: BTreeMap<String, f64>) -> RunRequest {
+    RunRequest { target: Target::Hold(asset.into()), reference_prices: prices, ..request(run_id, weights(&[("USDT", 1.0)]), exchange) }
+}
+
+#[test]
+fn a_coin_that_left_the_ranking_is_still_sold() {
+    let conn = db();
+    let store = SqliteStore { conn: &conn };
+    let venue = MockSpot::new();
+    seed(&conn, &venue, "acct-left-rank", &[("SOL", 10.0)]);
+    // Today's signal has no SOL (it left the ranking): no reference price for it.
+    let mut prices = refs();
+    prices.remove("SOL");
+    let rec = Engine::default().run(&store, &venue, &hold("r-left", "ETH", "acct-left-rank", prices)).unwrap();
+    assert_eq!(rec.status, RunStatus::Done, "{:?}", rec.errors);
+    assert_eq!(venue.sent(), ["sell SOLUSDT", "buy ETHUSDT"]);
+    assert!(rec.dust.is_empty(), "{:?}", rec.dust);
+}
+
+#[test]
+fn an_unconfirmed_send_is_asked_about_before_anything_is_sent_again() {
+    let conn = db();
+    let store = SqliteStore { conn: &conn };
+    let mut venue = MockSpot::new();
+    venue.drop_send_on = Some(1);
+    seed(&conn, &venue, "acct-dropped", &[("USDT", 1_000.0)]);
+    let req = hold("r-dropped", "ETH", "acct-dropped", refs());
+    let first = Engine::default().run(&store, &venue, &req).unwrap();
+    assert_eq!(first.status, RunStatus::Interrupted, "an order the venue does not show yet is not 'never sent'");
+    assert_eq!(store.orders("r-dropped").unwrap()[0].state, OrderState::Unknown);
+    assert_eq!(venue.calls(), 1);
+    // The resume asks first; the venue has nothing, so the leg is sent once more and fills.
+    let second = Engine::default().run(&store, &venue, &req).unwrap();
+    assert_eq!(second.status, RunStatus::Done, "{:?}", second.errors);
+    assert_eq!(venue.calls(), 2);
+    assert!(second.holdings_after.unwrap().contains_key("ETH"));
+}
+
+#[test]
+fn an_order_still_open_on_the_venue_stops_the_run_without_a_second_order() {
+    let conn = db();
+    let store = SqliteStore { conn: &conn };
+    let mut venue = MockSpot::new();
+    venue.open_on = Some(1);
+    seed(&conn, &venue, "acct-open", &[("USDT", 1_000.0)]);
+    let req = hold("r-open", "ETH", "acct-open", refs());
+    let first = Engine::default().run(&store, &venue, &req).unwrap();
+    assert_eq!(first.status, RunStatus::Interrupted);
+    assert_eq!(venue.calls(), 1);
+    // Asked again, it is still open: still nothing new is sent.
+    let second = Engine::default().run(&store, &venue, &req).unwrap();
+    assert_eq!(second.status, RunStatus::Interrupted);
+    assert_eq!(venue.calls(), 1);
+}
+
+#[test]
+fn a_paper_perp_long_needs_its_margin_not_its_notional() {
+    let conn = db();
+    let mut market = MockSpot::new();
+    market.perp = true;
+    let eth = market.instrument("ETH/USDT").unwrap();
+    let order = OrderRequest {
+        client_order_id: "p1".into(),
+        instrument: eth,
+        side: Side::Buy,
+        qty: 0.6,
+        limit_price: 4_100.0,
+        reduce_only: false,
+        market: false,
+    };
+    // 0.6 ETH is about 2,400 USDT of notional against 1,000 USDT: 3x leverage needs about 800 of margin.
+    let at_1x = PaperVenue::new(&market, &conn, "paper:a", "paper-perp", 0.001, 0.0);
+    at_1x.fund_if_empty("USDT", 1_000.0).unwrap();
+    assert_eq!(at_1x.place(&order).unwrap().status, OrderStatus::Rejected);
+    let at_3x = PaperVenue::new(&market, &conn, "paper:b", "paper-perp", 0.001, 0.0).with_leverage(3.0);
+    at_3x.fund_if_empty("USDT", 1_000.0).unwrap();
+    let report = at_3x.place(&OrderRequest { client_order_id: "p2".into(), ..order }).unwrap();
+    assert_eq!(report.status, OrderStatus::Filled, "{:?}", report.message);
 }

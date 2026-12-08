@@ -334,6 +334,18 @@ impl Exec<'_> {
         self.store.save_run(&self.rec).map_err(|e| Stop(RunStatus::Failed, e))
     }
 
+    /// An order whose outcome is not known yet: kept as Unknown (the resume asks the venue about it before anything
+    /// else is sent) and the run stops as Interrupted.
+    fn unresolved(&mut self, i: usize, report: Option<OrderReport>, why: String) -> Stop {
+        self.orders[i].state = OrderState::Unknown;
+        if report.is_some() {
+            self.orders[i].report = report;
+        }
+        self.orders[i].updated_at = now_rfc3339();
+        let _ = self.store.save_order(&self.orders[i], &self.req.exchange_id);
+        Stop(RunStatus::Interrupted, why)
+    }
+
     fn reference(&self, asset: &str) -> Option<f64> {
         self.req
             .reference_prices
@@ -386,6 +398,9 @@ impl Exec<'_> {
             }
             let (inst, id) = (self.orders[i].instrument.clone(), self.orders[i].client_order_id.clone());
             match self.venue.query_by_client_id(&inst, &id) {
+                Ok(Some(report)) if report.status == OrderStatus::Open => {
+                    return Err(Stop(RunStatus::Interrupted, format!("order {id} is still open on the venue; asked again on the next attempt")));
+                }
                 Ok(Some(report)) => {
                     self.rec.notes.push(format!("{id}: found on the venue after a restart ({:?})", report.status));
                     self.orders[i].state = OrderState::Done;
@@ -537,7 +552,8 @@ impl Exec<'_> {
                 }
                 let inst = self.instrument(&asset, &quote)?;
                 let q = inst.filters.round_qty_down(qty);
-                let price = self.reference(&asset).unwrap_or(0.0);
+                // A coin no longer in today's signal (it left the ranking) is still sold: the venue's mid prices it.
+                let price = self.value_price(&asset).unwrap_or(0.0);
                 if inst.tradable(q, price) {
                     sells.push((asset, q, inst));
                 } else {
@@ -835,7 +851,9 @@ impl Exec<'_> {
                 }
                 let inst = self.instrument(&asset, &quote)?;
                 let q = inst.filters.round_qty_down(qty.abs());
-                if !inst.tradable(q, self.reference(&asset).unwrap_or(0.0)) {
+                // A position in a coin no longer in today's signal is still closed: the venue's mid prices it.
+                let price = self.value_price(&asset).unwrap_or(0.0);
+                if !inst.tradable(q, price) {
                     self.rec.dust.push(format!("{asset}: {} left below the venue's minimum stays open", qty));
                     self.dusted.insert(asset);
                     continue;
@@ -1113,6 +1131,11 @@ impl Exec<'_> {
 
         let mut venue_said_no = false;
         let outcome = match self.venue.place(&request) {
+            // Still working on the venue (a swap not confirmed yet, an order not settled): neither filled nor
+            // gone. Nothing more is sent until the next attempt has asked the venue about it.
+            Ok(report) if report.status == OrderStatus::Open => {
+                return Err(self.unresolved(i, Some(report), format!("{client_order_id}: still open on the venue; asked again on the next attempt")));
+            }
             Ok(report) => {
                 self.orders[i].state = OrderState::Done;
                 self.orders[i].report = Some(report.clone());
@@ -1125,16 +1148,20 @@ impl Exec<'_> {
             }
             // An error may still mean the order went through: ask.
             Err(e) => match self.venue.query_by_client_id(inst, &client_order_id) {
+                Ok(Some(report)) if report.status == OrderStatus::Open => {
+                    return Err(self.unresolved(i, Some(report), format!("{client_order_id}: the venue answered \"{e}\" and has the order still open; asked again on the next attempt")));
+                }
                 Ok(Some(report)) => {
                     self.rec.notes.push(format!("{client_order_id}: the venue answered \"{e}\" but has the order"));
                     self.orders[i].state = OrderState::Done;
                     self.orders[i].report = Some(report.clone());
                     OrderOutcome::Report(report)
                 }
+                // Not shown is not proof it never arrived: a venue can accept an order and show it seconds later
+                // (Lighter says so itself). The next attempt asks again; only "not there" then lets it be sent anew.
                 Ok(None) => {
-                    self.orders[i].state = OrderState::NotSent;
-                    self.orders[i].error = Some(e.clone());
-                    OrderOutcome::Refused(e)
+                    self.orders[i].error = Some(format!("{e}; the venue does not show the order yet"));
+                    return Err(self.unresolved(i, None, format!("{client_order_id}: the venue answered \"{e}\" and does not show the order yet; asked again before anything else is sent")));
                 }
                 Err(e2) => {
                     self.orders[i].state = OrderState::Unknown;

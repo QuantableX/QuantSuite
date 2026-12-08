@@ -1313,7 +1313,10 @@ impl ExecutionVenue for HyperliquidVenue {
         let side = if order["side"].as_str() == Some("B") { Side::Buy } else { Side::Sell };
         let fills = if filled > 0.0 {
             let since = order["timestamp"].as_i64().unwrap_or(0) - 5_000;
-            self.fills_since(since).ok().and_then(|f| sum_fills(&f, oid))
+            // Without its fills the order's price would be its limit, up to 50 % off the real one: the outcome stays
+            // unknown and the engine asks again on the next attempt.
+            let fills = self.fills_since(since).map_err(|e| format!("order {oid} filled {filled}, but its fills cannot be read: {e}"))?;
+            sum_fills(&fills, oid)
         } else {
             None
         };
