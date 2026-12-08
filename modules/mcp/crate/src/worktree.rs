@@ -585,13 +585,32 @@ fn unlink_links(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
     }
 }
 
+/// A repository's own checkout, never an agent worktree: its `.git` is a
+/// folder (a linked worktree has a `.git` file), or git lists it first.
+fn is_main_checkout(repo: &Path, path: &Path) -> bool {
+    if path.join(".git").is_dir() {
+        return true;
+    }
+    let main = run(repo, &["worktree", "list", "--porcelain"])
+        .ok()
+        .and_then(|text| text.lines().find_map(|l| l.strip_prefix("worktree ")).map(str::to_string));
+    main.is_some_and(|m| norm(&m) == norm(&path.to_string_lossy()))
+}
+
 /// Delete a worktree's checkout and unregister it. Links inside are dropped
 /// first (never followed). `git worktree remove --force` is retried — a
 /// shell that just exited may still hold the folder on Windows — and when
 /// git gives up after dropping the `.git` link (the folder then stays behind,
 /// seen 2026-09-03) a plain recursive delete finishes the job. Whatever
 /// happens to the folder, stale cargo outputs in the main checkout are reset.
+/// A repository's own checkout is never touched (`is_main_checkout`).
 pub fn remove_checkout(repo: &Path, path: &Path) -> Result<Removed, String> {
+    if is_main_checkout(repo, path) {
+        return Err(format!(
+            "refused to delete {}: it is the repository's own checkout, not an agent worktree",
+            path.display()
+        ));
+    }
     let mut removed = Removed::default();
     let path_s = path.to_string_lossy().into_owned();
     let mut failure: Option<String> = None;
@@ -712,11 +731,15 @@ pub fn invalidate_stale_cargo_outputs(repo_root: &str) -> Vec<String> {
     names
 }
 
-/// Every worktree of the repository, the main checkout first.
+/// Every worktree of the repository, the main checkout first. Git always
+/// lists the main checkout first, whichever worktree it runs in — so that
+/// entry is the main one, not the one that equals `repo_root`: an agent
+/// passing its own worktree as the repository made the real main checkout
+/// look like an agent worktree, and `remove_worktree(worktree="main")`
+/// deleted it, `.git` included.
 pub fn list(repo_root: &str) -> Result<Vec<Entry>, String> {
     let repo = Path::new(repo_root);
     let text = run(repo, &["worktree", "list", "--porcelain"])?;
-    let root_norm = norm(repo_root);
     let mut out = Vec::new();
     let mut path = String::new();
     let mut head = String::new();
@@ -726,7 +749,7 @@ pub fn list(repo_root: &str) -> Result<Vec<Entry>, String> {
             return;
         }
         let p = native(path);
-        let main = norm(&p) == root_norm;
+        let main = out.is_empty();
         let base = branch.as_deref().and_then(|b| base_of(repo, b));
         out.push(Entry { path: p, branch: branch.take(), head: std::mem::take(head), main, base });
         path.clear();
@@ -781,7 +804,10 @@ pub fn find(repo_root: &str, ident: &str) -> Result<Worktree, String> {
     };
     let branch = e.branch.clone().ok_or_else(|| format!("the worktree at {} is detached; nothing to merge", e.path))?;
     let base = e.base.clone().unwrap_or_else(|| default_branch(repo));
-    Ok(Worktree { repo_root: repo_root.to_string(), path: e.path.clone(), branch, base })
+    // Merges and cleanups run in the main checkout, even when the caller
+    // named the repository by one of its worktrees.
+    let main = entries.iter().find(|e| e.main).map_or_else(|| repo_root.to_string(), |m| m.path.clone());
+    Ok(Worktree { repo_root: main, path: e.path.clone(), branch, base })
 }
 
 /// `XY path` lines of `git status --porcelain`.
@@ -831,11 +857,18 @@ fn parse_shortstat(text: &str) -> (u32, u32) {
     (add, del)
 }
 
-fn commits_ahead(cwd: &Path, base: &str, tip: &str) -> u32 {
-    run(cwd, &["rev-list", "--count", &format!("{base}..{tip}")])
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0)
+/// An error when git cannot count (a base branch that is gone, say) — never
+/// a 0 that reads as "nothing to merge" and lets the cleanup delete the
+/// branch with its commits.
+fn commits_ahead(cwd: &Path, base: &str, tip: &str) -> Result<u32, String> {
+    let text = run(cwd, &["rev-list", "--count", &format!("{base}..{tip}")])?;
+    text.trim().parse().map_err(|_| format!("git rev-list gave no commit count for {base}..{tip}: {text}"))
+}
+
+/// Every commit of `branch` is on `base` — the branch can go without losing
+/// anything. Errors (a missing ref) count as "no".
+fn merged_into(repo: &Path, branch: &str, base: &str) -> bool {
+    run(repo, &["merge-base", "--is-ancestor", branch, base]).is_ok()
 }
 
 pub fn status(wt: &Worktree) -> Status {
@@ -847,7 +880,7 @@ pub fn status(wt: &Worktree) -> Status {
             base: wt.base.clone(),
             path: wt.path.clone(),
             exists: false,
-            commits: commits_ahead(Path::new(&wt.repo_root), &wt.base, &wt.branch),
+            commits: commits_ahead(Path::new(&wt.repo_root), &wt.base, &wt.branch).unwrap_or(0),
             files: Vec::new(),
             additions: 0,
             deletions: 0,
@@ -860,7 +893,7 @@ pub fn status(wt: &Worktree) -> Status {
         base: wt.base.clone(),
         path: wt.path.clone(),
         exists: true,
-        commits: commits_ahead(dir, &wt.base, "HEAD"),
+        commits: commits_ahead(dir, &wt.base, "HEAD").unwrap_or(0),
         files,
         additions,
         deletions,
@@ -931,6 +964,22 @@ pub fn commit_all(dir: &Path, message: &str) -> Result<bool, String> {
     Ok(true)
 }
 
+/// The files of a worktree no commit holds yet — staged, unstaged and
+/// untracked: a merge takes commits only, and removing the worktree after
+/// it deletes the rest. The dependency links from the main checkout are not
+/// the worktree's own work. A folder that is no checkout holds nothing.
+pub fn uncommitted(dir: &Path) -> Result<Vec<String>, String> {
+    if !dir.is_dir() || !dir.join(".git").exists() {
+        return Ok(Vec::new());
+    }
+    let text = run(dir, &["status", "--porcelain", "--untracked-files=all"])?;
+    Ok(parse_porcelain(&text)
+        .into_iter()
+        .map(|f| f.path)
+        .filter(|p| !is_dir_link(&dir.join(p.trim_end_matches('/'))))
+        .collect())
+}
+
 /// Land the branch on its base with `--no-ff`. Uncommitted work in the
 /// worktree is committed first. The main checkout must be on the base
 /// branch — nobody's branch is switched behind their back; on a conflict
@@ -942,22 +991,10 @@ pub fn merge(wt: &Worktree, message: Option<&str>, cleanup: bool) -> Result<Merg
     let label = wt.branch.trim_start_matches(BRANCH_PREFIX).to_string();
     let wip = message.map(str::trim).filter(|m| !m.is_empty()).map(str::to_string).unwrap_or_else(|| format!("Work in progress on {}", wt.branch));
     let committed = if dir.is_dir() { commit_all(dir, &wip)? } else { false };
-    let commits = commits_ahead(repo, &wt.base, &wt.branch);
+    let commits = commits_ahead(repo, &wt.base, &wt.branch)?;
     if commits == 0 {
         let mut message = format!("Nothing to merge — {} has no commits beyond {}.", wt.branch, wt.base);
-        let mut cleaned = false;
-        if cleanup {
-            match remove(wt) {
-                Ok(r) => {
-                    cleaned = true;
-                    for n in r.notes() {
-                        message.push(' ');
-                        message.push_str(&n);
-                    }
-                }
-                Err(e) => message.push_str(&format!(" Cleanup failed: {e}")),
-            }
-        }
+        let cleaned = cleanup && clean_up_merged(wt, &mut message);
         return Ok(MergeResult { merged: false, commits: 0, committed, cleaned, message });
     }
     let on = current_branch(repo)?;
@@ -974,20 +1011,32 @@ pub fn merge(wt: &Worktree, message: Option<&str>, cleanup: bool) -> Result<Merg
         return Err(crate::git_helpers::merge_failure(&wt.branch, &wt.base, &conflicted, &e));
     }
     let mut message = format!("Merged {} commit(s) from {} into {}.", commits, wt.branch, wt.base);
-    let mut cleaned = false;
-    if cleanup {
-        match remove(wt) {
-            Ok(r) => {
-                cleaned = true;
-                for n in r.notes() {
-                    message.push(' ');
-                    message.push_str(&n);
-                }
+    let cleaned = cleanup && clean_up_merged(wt, &mut message);
+    Ok(MergeResult { merged: true, commits, committed, cleaned, message })
+}
+
+/// `remove` after a merge, only once git confirms every commit of the
+/// branch is on its base: `remove` deletes the branch with `-D`, and a
+/// wrong "nothing to merge" must never take unmerged work with it. What
+/// happened goes into `message`; true when the worktree is gone.
+fn clean_up_merged(wt: &Worktree, message: &mut String) -> bool {
+    if !merged_into(Path::new(&wt.repo_root), &wt.branch, &wt.base) {
+        message.push_str(&format!(" Cleanup skipped: {} has commits that are not on {}; the worktree and its branch stay.", wt.branch, wt.base));
+        return false;
+    }
+    match remove(wt) {
+        Ok(r) => {
+            for n in r.notes() {
+                message.push(' ');
+                message.push_str(&n);
             }
-            Err(e) => message.push_str(&format!(" Cleanup failed: {e}")),
+            true
+        }
+        Err(e) => {
+            message.push_str(&format!(" Cleanup failed: {e}"));
+            false
         }
     }
-    Ok(MergeResult { merged: true, commits, committed, cleaned, message })
 }
 
 /// Delete the worktree and its branch, commits included (`remove_checkout`
@@ -1206,6 +1255,84 @@ mod tests {
         assert!(!err.starts_with(MERGE_CONFLICT), "not a conflict: {err}");
         assert_eq!(readme(&root), "uncommitted in main\n", "the user's edit survives");
         let _ = remove(&wt2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The main checkout is the first entry git lists, whichever worktree
+    /// names the repository. Regression: with an agent's worktree passed as
+    /// `repo`, the real main checkout looked like an agent worktree and
+    /// `remove_worktree(worktree="main")` ran `remove_dir_all` on it, `.git`
+    /// included.
+    #[test]
+    fn the_main_checkout_is_never_an_agent_worktree() {
+        if git().arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+            eprintln!("skipped: no git here");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("qs-mcp-main-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        init_repo(&root).expect("repo");
+        let repo = repo_root(&root).expect("a repo");
+        let (wt, _) = create(&repo, "guard", None).expect("worktree");
+
+        // The agent names the repository by its own worktree.
+        let entries = list(&wt.path).expect("list");
+        assert!(entries[0].main, "{entries:?}");
+        assert_eq!(norm(&entries[0].path), norm(&repo));
+        assert!(!entries[1].main, "{entries:?}");
+        assert!(find(&wt.path, "main").is_err(), "the main checkout is not an agent worktree");
+        let found = find(&wt.path, &wt.branch).expect("its own worktree");
+        assert_eq!(norm(&found.repo_root), norm(&repo), "merges and cleanups run in the main checkout");
+
+        // Whatever a caller hands in, the main checkout is not deleted.
+        let main_as_worktree = Worktree { repo_root: wt.path.clone(), path: repo.clone(), branch: "main".into(), base: "main".into() };
+        assert!(remove(&main_as_worktree).is_err());
+        assert!(remove_checkout(Path::new(&wt.path), &root).is_err());
+        assert!(root.join(".git").is_dir(), "the repository is intact");
+        assert!(root.join("README.md").is_file(), "the checkout is intact");
+        assert!(branch_exists(&root, "main"));
+
+        remove(&found).expect("the agent worktree itself goes");
+        assert!(!Path::new(&wt.path).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A merge whose commit count fails (its base branch is gone) is an
+    /// error, not "nothing to merge" — whose cleanup deleted the branch with
+    /// `-D`, commits included. Cleanup after a merge also needs the branch
+    /// to be on its base.
+    #[test]
+    fn a_failed_commit_count_never_deletes_the_branch() {
+        if git().arg("--version").output().map(|o| !o.status.success()).unwrap_or(true) {
+            eprintln!("skipped: no git here");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("qs-mcp-keep-branch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        init_repo(&root).expect("repo");
+        let repo = repo_root(&root).expect("a repo");
+        let (wt, _) = create(&repo, "keep", None).expect("worktree");
+        let wtp = Path::new(&wt.path);
+        std::fs::write(wtp.join("work.txt"), "precious\n").unwrap();
+        run(wtp, &["add", "."]).unwrap();
+        run(wtp, &["commit", "-q", "-m", "precious work"]).unwrap();
+
+        let base_gone = Worktree { base: "deleted-base".into(), ..wt.clone() };
+        assert!(merge(&base_gone, None, true).is_err());
+        assert!(branch_exists(&root, &wt.branch), "the branch and its commit stay");
+        assert!(wtp.join("work.txt").is_file(), "the worktree stays");
+
+        let mut message = String::new();
+        assert!(!clean_up_merged(&wt, &mut message), "unmerged: {message}");
+        assert!(message.contains("Cleanup skipped"), "{message}");
+        assert!(branch_exists(&root, &wt.branch));
+
+        let r = merge(&wt, None, true).expect("the real merge");
+        assert!(r.merged && r.cleaned, "{r:?}");
+        assert!(root.join("work.txt").is_file());
+        assert!(!branch_exists(&root, &wt.branch));
         let _ = std::fs::remove_dir_all(&root);
     }
 

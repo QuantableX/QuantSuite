@@ -257,6 +257,42 @@ impl KanbanCard {
         }
         Ok(())
     }
+
+    /// A card that can still be cancelled: not archived, not finished.
+    pub fn ensure_cancellable(&self) -> Result<(), String> {
+        if self.archived_at.is_some() {
+            return Err(format!("Card '{}' is archived — it is finished work.", self.title));
+        }
+        if matches!(self.status, CardStatus::Merged | CardStatus::Cancelled) {
+            return Err(format!("Card '{}' is already {}.", self.title, self.status.as_str()));
+        }
+        Ok(())
+    }
+
+    /// What an agent may cancel or delete through the MCP tools (`action`
+    /// names the tool's verb). Both remove a claimed card's worktree and
+    /// branch, so a claimed card is only its claiming agent's to remove,
+    /// and on an approval board a card in Review or Done waits on the
+    /// user's decision. The user's own actions in the board do not come
+    /// through here.
+    pub fn ensure_agent_may_remove(&self, agent_id: Option<&str>, approval_board: bool, action: &str) -> Result<(), String> {
+        if approval_board && matches!(self.column, KanbanColumn::Review | KanbanColumn::Done) {
+            return Err(format!(
+                "Card '{}' is in {} on an approval board: it waits on the user's decision. Only the user can {action} it, in the board.",
+                self.title,
+                self.column.as_str()
+            ));
+        }
+        if let Some(owner) = self.agent_id.as_deref() {
+            if agent_id.map(str::trim) != Some(owner) {
+                return Err(format!(
+                    "Card '{}' is claimed by '{owner}': its worktree and branch are that agent's work. Only '{owner}' can {action} it (pass agent_id), or the user in the board.",
+                    self.title
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1143,6 +1179,7 @@ impl KanbanDb {
             .unchecked_transaction()
             .map_err(|e| format!("Begin cancel tx: {e}"))?;
         let card = self.get_card_inner(&tx, card_id)?;
+        card.ensure_cancellable()?;
 
         let now = now_ts();
         tx.execute(
@@ -1401,6 +1438,46 @@ mod tests {
         assert_eq!(rework.status, CardStatus::InProgress);
         db.complete_card("c1", Some("agent")).unwrap();
         assert_eq!(db.approve_card("c1").unwrap().status, CardStatus::Merged);
+        drop(db);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Cancel and delete through the MCP tools remove a claimed card's
+    /// worktree and branch: only the claiming agent may, and on an approval
+    /// board nobody but the user touches Review or Done. A finished card
+    /// cannot be cancelled at all.
+    #[test]
+    fn only_the_claiming_agent_removes_a_claimed_card() {
+        let (db, dir) = temp_db("agent-remove");
+        add(&db, "plan", &KanbanColumn::Plan);
+        let plan = db.get_card("plan").unwrap().unwrap();
+        for approval_board in [false, true] {
+            assert!(plan.ensure_agent_may_remove(None, approval_board, "cancel").is_ok(), "nobody's work yet");
+        }
+
+        add(&db, "c1", &KanbanColumn::Plan);
+        let claimed = db.claim_card("c1", "agent-1", "agent/agent-1-c1", "/wt/c1", false).unwrap();
+        for approval_board in [false, true] {
+            let no_id = claimed.ensure_agent_may_remove(None, approval_board, "cancel").unwrap_err();
+            assert!(no_id.contains("claimed by 'agent-1'"), "{no_id}");
+            assert!(claimed.ensure_agent_may_remove(Some("agent-2"), approval_board, "delete").is_err());
+            assert!(claimed.ensure_agent_may_remove(Some("agent-1"), approval_board, "cancel").is_ok());
+        }
+
+        let review = db.complete_card("c1", Some("agent-1")).unwrap();
+        assert!(review.ensure_agent_may_remove(Some("agent-1"), false, "cancel").is_ok(), "auto_apply: the agent's own conflict");
+        let waiting = review.ensure_agent_may_remove(Some("agent-1"), true, "cancel").unwrap_err();
+        assert!(waiting.contains("approval board"), "{waiting}");
+
+        let merged = db.approve_card("c1").unwrap();
+        assert!(merged.ensure_agent_may_remove(None, true, "delete").is_err(), "Done on an approval board");
+        assert!(merged.ensure_agent_may_remove(None, false, "delete").is_ok());
+        assert!(merged.ensure_cancellable().is_err());
+        assert!(db.cancel_card("c1").is_err(), "a merged card is not cancelled");
+        assert_eq!(db.get_card("c1").unwrap().unwrap().status, CardStatus::Merged);
+
+        assert_eq!(db.cancel_card("plan").unwrap().status, CardStatus::Cancelled);
+        assert!(db.cancel_card("plan").is_err(), "cancelled once");
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
     }

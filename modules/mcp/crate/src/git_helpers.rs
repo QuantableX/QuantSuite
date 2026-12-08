@@ -159,6 +159,9 @@ pub fn delete_branch(project_root: &str, branch_name: &str, force: bool) -> Resu
 
 /// Merge a branch into main with --no-ff.
 /// Returns Ok(()) on success, or Err with conflict info on failure.
+/// The main checkout must already be on `main_branch`, as in
+/// `worktree::merge`: it is the user's checkout, and switching its branch
+/// behind their back (a `git checkout` here did) moves their work.
 pub fn merge_branch(
     project_root: &str,
     branch_name: &str,
@@ -166,9 +169,12 @@ pub fn merge_branch(
     card_id: &str,
     card_title: &str,
 ) -> Result<(), String> {
-    // First checkout main
-    run_git(&["checkout", main_branch], project_root)
-        .map_err(|e| format!("Failed to checkout {}: {}", main_branch, e))?;
+    let on = get_current_branch(project_root)?;
+    if on != main_branch {
+        return Err(format!(
+            "The main checkout at {project_root} is on '{on}', not '{main_branch}'. Switch it to '{main_branch}' (or ask the user to), then merge again."
+        ));
+    }
 
     let merge_msg = format!(
         "merge: card-{} - {}",
@@ -347,5 +353,51 @@ fn add_to_gitignore(project_root: &str, entry: &str) {
             format!("{}\n{}\n", contents, entry)
         };
         let _ = std::fs::write(&gitignore_path, new_contents);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A card merge never switches the main checkout's branch: on another
+    /// branch it refuses and leaves the checkout as it was (a `git checkout`
+    /// used to switch it); on the base branch it merges.
+    #[test]
+    fn merge_branch_never_switches_the_main_checkout() {
+        let root = std::env::temp_dir().join(format!("qs-mcp-merge-branch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let repo = root.to_string_lossy().into_owned();
+        for args in [
+            &["init", "-q"][..],
+            &["symbolic-ref", "HEAD", "refs/heads/main"][..],
+            &["config", "user.name", "QuantMCP Test"][..],
+            &["config", "user.email", "mcp@example.invalid"][..],
+            &["config", "commit.gpgsign", "false"][..],
+        ] {
+            if run_git(args, &repo).is_err() {
+                eprintln!("skipped: no usable git here");
+                return;
+            }
+        }
+        std::fs::write(root.join("README.md"), "hello\n").unwrap();
+        run_git(&["add", "."], &repo).unwrap();
+        run_git(&["commit", "-q", "-m", "init"], &repo).unwrap();
+        run_git(&["checkout", "-q", "-b", "agent/x-1"], &repo).unwrap();
+        std::fs::write(root.join("card.txt"), "card work\n").unwrap();
+        run_git(&["add", "."], &repo).unwrap();
+        run_git(&["commit", "-q", "-m", "card work"], &repo).unwrap();
+        run_git(&["checkout", "-q", "-b", "user-feature", "main"], &repo).unwrap();
+
+        let err = merge_branch(&repo, "agent/x-1", "main", "12345678-card", "Card").unwrap_err();
+        assert!(err.contains("is on 'user-feature'"), "{err}");
+        assert_eq!(get_current_branch(&repo).unwrap(), "user-feature", "the user's branch stays checked out");
+        assert!(!root.join("card.txt").exists(), "nothing merged");
+
+        run_git(&["checkout", "-q", "main"], &repo).unwrap();
+        merge_branch(&repo, "agent/x-1", "main", "12345678-card", "Card").expect("on main it merges");
+        assert!(root.join("card.txt").is_file());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

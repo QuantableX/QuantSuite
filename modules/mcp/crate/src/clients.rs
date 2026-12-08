@@ -948,25 +948,57 @@ fn stdio_of<'a>(target: &'a Target<'a>) -> Result<Stdio<'a>, String> {
         .ok_or_else(|| format!("'{}' has no command — it is not a stdio server", target.name()))
 }
 
-fn cli_command(binary: &str, args: &[String]) -> tokio::process::Command {
+fn cli_command(binary: &str, args: &[String]) -> Result<tokio::process::Command, String> {
     // On Windows the npm-installed CLIs are .cmd scripts that need cmd /C;
-    // native .exe binaries run through it just as well.
-    let mut cmd = tokio::process::Command::new(if cfg!(windows) { "cmd" } else { binary });
-    if cfg!(windows) {
+    // native .exe binaries run through it just as well. cmd reads the rest
+    // of the line as its own syntax, so every argument goes in through
+    // `cmd_arg`: a server URL with `&` in it stays one argument instead of
+    // starting a second command.
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut cmd = tokio::process::Command::new("cmd");
         cmd.arg("/C").arg(binary);
-    }
-    cmd.args(args);
+        for arg in args {
+            cmd.raw_arg(cmd_arg(arg)?);
+        }
+        cmd
+    };
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut cmd = tokio::process::Command::new(binary);
+        cmd.args(args);
+        cmd
+    };
     // A CLI installed after the suite started is found through the current
     // PATH (see `qs_core::system_path`), and so are the tools it runs itself.
     cmd.env("PATH", qs_core::system_path::current());
     #[cfg(windows)]
     cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    cmd
+    Ok(cmd)
+}
+
+/// One argument on a `cmd /C` line: as it is when cmd has nothing to read
+/// in it, else in double quotes — inside them `& | < > ^ ( )` are plain
+/// text, and the program's own parser (an npm shim's `%*` passes them on)
+/// drops the quotes again. Trailing backslashes are doubled so they do not
+/// escape the closing quote. A `"` inside would end the quoting early, so
+/// such an argument is refused.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn cmd_arg(arg: &str) -> Result<String, String> {
+    const CMD_SYNTAX: &[char] = &[' ', '\t', '&', '|', '<', '>', '^', '(', ')', '%', '!', ',', ';', '='];
+    if arg.contains('"') {
+        return Err(format!("{arg} contains a double quote, which cannot be passed through cmd safely"));
+    }
+    if !arg.is_empty() && !arg.contains(CMD_SYNTAX) {
+        return Ok(arg.to_string());
+    }
+    let trailing = arg.len() - arg.trim_end_matches('\\').len();
+    Ok(format!("\"{arg}{}\"", "\\".repeat(trailing)))
 }
 
 /// Run the CLI and return `(success, first meaningful output line)`.
 async fn run_cli(binary: &str, args: &[String]) -> Result<(bool, String), String> {
-    let output = cli_command(binary, args)
+    let output = cli_command(binary, args)?
         .output()
         .await
         .map_err(|e| format!("Failed to run {}: {}", binary, e))?;
@@ -1681,5 +1713,29 @@ mod tests {
         );
         let already = "mcp-servers:\n  - http://localhost:3100/mcp\n";
         assert_eq!(yaml_list_with(already, "mcp-servers", url), already);
+    }
+
+    #[test]
+    fn cmd_arguments_are_quoted_where_cmd_would_read_them() {
+        assert_eq!(cmd_arg("mcp").unwrap(), "mcp");
+        assert_eq!(cmd_arg("http://localhost:3100/mcp").unwrap(), "http://localhost:3100/mcp");
+        assert_eq!(cmd_arg("http://x/mcp?a=1&b=2").unwrap(), "\"http://x/mcp?a=1&b=2\"");
+        assert_eq!(cmd_arg("a|b>c").unwrap(), "\"a|b>c\"");
+        assert_eq!(cmd_arg("").unwrap(), "\"\"");
+        assert_eq!(cmd_arg(r"C:\with space\").unwrap(), r#""C:\with space\\""#, "the closing quote is not escaped");
+        assert!(cmd_arg("say \"hi\" & more").is_err(), "a quote would end the quoting");
+    }
+
+    /// The arguments reach the program whole: `echo` stands in for a CLI.
+    /// Regression: a URL with `&` went onto the `cmd /C` line unquoted, and
+    /// cmd ran what followed it as a second command.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_url_with_an_ampersand_runs_no_second_command() {
+        let url = "http://127.0.0.1:9/mcp?a=1&echo:INJECTED".to_string();
+        let out = cli_command("echo", &[url]).unwrap().output().await.unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(!text.lines().any(|l| l.trim() == "INJECTED"), "{text}");
+        assert!(text.contains("a=1&echo:INJECTED"), "{text}");
     }
 }
