@@ -226,6 +226,7 @@ fn request(run_id: &str, target: PortfolioTarget, exchange: &str) -> RunRequest 
         initial_capital: None,
         initial_holdings: None,
         leverage: 1.0,
+        armed_rows: Vec::new(),
     }
 }
 

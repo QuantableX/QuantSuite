@@ -172,7 +172,15 @@ pub struct Fill {
     pub fee_amount: f64,
     /// True when the fee's quote value is a valuation, not a venue figure.
     pub fee_estimated: bool,
+    /// A later order of this fill whose outcome is unknown (it failed and the
+    /// venue could not be asked): what it did is not in the figures above.
+    pub unknown: Option<String>,
 }
+
+/// The start of an error whose order may or may not have gone through: the
+/// bot then sends nothing more for it by itself (a second exit could sell
+/// coins it does not own on a shared account).
+pub const UNKNOWN_OUTCOME: &str = "Outcome unknown";
 
 impl Fill {
     /// The fee charged in the quote asset — the part that leaves the bot's
@@ -299,6 +307,7 @@ pub fn normalize_binance_fill(resp: &Value, filters: &SymbolFilters) -> Result<F
         fee_asset,
         fee_amount,
         fee_estimated,
+        unknown: None,
     })
 }
 
@@ -342,6 +351,7 @@ pub fn normalize_bybit_order(row: &Value, filters: &SymbolFilters) -> Result<Fil
         fee_asset,
         fee_amount,
         fee_estimated,
+        unknown: None,
     })
 }
 
@@ -419,19 +429,20 @@ impl LiveBroker {
 
     /// One IOC order. An error from the venue is looked up by client id
     /// before it counts — the order may have gone through.
-    fn send(&self, order: &OrderRequest) -> Result<OrderReport, String> {
+    /// The order's report, or why not and whether it may have gone through anyway.
+    fn send(&self, order: &OrderRequest) -> Result<OrderReport, (String, bool)> {
         // A bot that was still starting when "Stop all trading" came in is not stopped by it: it sends nothing here.
         if crate::execution::store::kill_switch_seen() {
-            return Err("\"Stop all trading\" is on: no order is sent.".into());
+            return Err(("\"Stop all trading\" is on: no order is sent.".into(), false));
         }
         match self.venue.place(order) {
             Ok(report) => Ok(report),
             Err(e) => match self.venue.query_by_client_id(&order.instrument, &order.client_order_id) {
                 Ok(Some(report)) => Ok(report),
-                Ok(None) => Err(e),
-                Err(e2) => Err(format!(
-                    "{e}; the outcome of order {} is unknown (the lookup failed: {e2}) — check the exchange",
-                    order.client_order_id
+                Ok(None) => Err((e, false)),
+                Err(e2) => Err((
+                    format!("{e}; the outcome of order {} is unknown (the lookup failed: {e2}) — check the exchange", order.client_order_id),
+                    true,
                 )),
             },
         }
@@ -459,6 +470,7 @@ impl LiveBroker {
             Amount::Quote(q) | Amount::Base(q) => q,
         };
         let mut depth = 0;
+        let mut unknown = None;
         for _ in 0..=crate::execution::engine::MAX_RETRIES {
             // A base amount on a venue with market orders needs nothing from the
             // book, so a book that cannot be read does not stop a sell.
@@ -496,10 +508,14 @@ impl LiveBroker {
             };
             let report = match self.send(&order) {
                 Ok(report) => report,
-                Err(e) if reports.is_empty() => return Err(e),
-                Err(e) => {
+                Err((e, true)) if reports.is_empty() => return Err(format!("{UNKNOWN_OUTCOME}: {e}")),
+                Err((e, _)) if reports.is_empty() => return Err(e),
+                Err((e, maybe_filled)) => {
                     // The fills so far stand; this order's outcome may be unknown: said, never swallowed.
                     log::warn!(target: "algo", "{}: order {} after a partial fill failed: {e} (check the exchange)", self.label, order.client_order_id);
+                    if maybe_filled {
+                        unknown = Some(e);
+                    }
                     break;
                 }
             };
@@ -525,7 +541,9 @@ impl LiveBroker {
                 break;
             }
         }
-        merge_reports(&reports).ok_or_else(|| "nothing filled: the market took none of it".to_string())
+        merge_reports(&reports)
+            .map(|fill| Fill { unknown, ..fill })
+            .ok_or_else(|| "nothing filled: the market took none of it".to_string())
     }
 }
 
@@ -547,6 +565,7 @@ pub fn merge_reports(reports: &[OrderReport]) -> Option<Fill> {
         fee_asset: first.fee_asset.clone(),
         fee_amount: reports.iter().filter(|r| r.fee_asset.eq_ignore_ascii_case(&first.fee_asset)).map(|r| r.fee_amount).sum(),
         fee_estimated: reports.iter().any(|r| r.fee_estimated),
+        unknown: None,
     })
 }
 
@@ -856,6 +875,10 @@ mod exit_tests {
         refuse_all: bool,
         /// Share of each order that fills, in turn; everything once empty.
         shares: Mutex<Vec<f64>>,
+        /// From this order on (1-based) the answer is lost.
+        fail_from: Option<usize>,
+        /// And the venue cannot be asked about it either.
+        lookup_fails: bool,
     }
 
     impl ExecutionVenue for ThinVenue {
@@ -888,6 +911,9 @@ mod exit_tests {
         }
         fn place(&self, o: &OrderRequest) -> Result<OrderReport, String> {
             self.sent.lock().unwrap().push(o.clone());
+            if self.fail_from.is_some_and(|n| self.sent.lock().unwrap().len() >= n) {
+                return Err("timeout".into());
+            }
             let far = (o.limit_price - 100.0).abs() / 100.0;
             if self.refuse_all || self.refuse_beyond.is_some_and(|max| far > max) {
                 return Ok(OrderReport::empty(&o.client_order_id, OrderStatus::Rejected, "refused"));
@@ -926,6 +952,9 @@ mod exit_tests {
             Ok(())
         }
         fn query_by_client_id(&self, _i: &Instrument, _id: &str) -> Result<Option<OrderReport>, String> {
+            if self.lookup_fails {
+                return Err("unreachable".into());
+            }
             Ok(None)
         }
         fn test_order(&self, _o: &OrderRequest) -> Result<String, String> {
@@ -995,6 +1024,25 @@ mod exit_tests {
         assert_eq!(sent.len(), 2);
         assert!((sent[1].qty - 4.0).abs() < 1e-9, "only the rest: {}", sent[1].qty);
         assert!(sent[1].market);
+    }
+
+    /// An order after a partial fill whose outcome is unknown is said in the
+    /// fill; one that never arrived is not; a first order with an unknown
+    /// outcome is an error that says so (review 2026-12-08).
+    #[test]
+    fn an_order_with_an_unknown_outcome_is_marked() {
+        let (b, _) = broker(ThinVenue { caps: spot(true), shares: Mutex::new(vec![0.6]), fail_from: Some(2), lookup_fails: true, ..Default::default() });
+        let fill = b.market_sell(&filters(), 10.0).unwrap();
+        assert!((fill.base_qty - 6.0).abs() < 1e-9, "{}", fill.base_qty);
+        assert!(fill.unknown.as_deref().is_some_and(|w| w.contains("unknown")), "{:?}", fill.unknown);
+
+        let (b, _) = broker(ThinVenue { caps: spot(true), shares: Mutex::new(vec![0.6]), fail_from: Some(2), ..Default::default() });
+        let fill = b.market_sell(&filters(), 10.0).unwrap();
+        assert_eq!(fill.unknown, None, "never arrived: nothing unknown");
+
+        let (b, _) = broker(ThinVenue { caps: spot(true), fail_from: Some(1), lookup_fails: true, ..Default::default() });
+        let err = b.market_sell(&filters(), 10.0).unwrap_err();
+        assert!(err.starts_with(UNKNOWN_OUTCOME), "{err}");
     }
 
     #[test]

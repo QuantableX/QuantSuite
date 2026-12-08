@@ -66,6 +66,10 @@ pub struct RunRequest {
     /// Perp: the position's leverage, already checked against the cap
     /// (Venues 4/5). 1 on spot.
     pub leverage: f64,
+    /// Live: the Manual rows (a system, a batch's funds) whose arming the run
+    /// trades on. Re-read before every order, like the kill switch: a Disarm
+    /// during the run stops the legs not sent yet.
+    pub armed_rows: Vec<String>,
 }
 
 /// A maintenance margin to assume when the venue does not tell one: the
@@ -300,6 +304,74 @@ impl Engine {
         rec.timings.insert("total".into(), t0.elapsed().as_millis() as u64);
         let (status, why) = match outcome {
             Ok(()) => (RunStatus::Done, None),
+            Err(Stop(status, why)) => (status, Some(why)),
+        };
+        if status != RunStatus::Interrupted {
+            store.set_holdings(&req.owner, &req.exchange_id, &holdings)?;
+            rec.holdings_after = Some(holdings);
+        }
+        Self::finish(store, rec, status, why, t0)
+    }
+
+    /// A run left Interrupted on an earlier day (its window passed with an
+    /// order of unknown outcome): its orders are looked up on the venue and
+    /// its fills reach the owner's books, without trading the rest of its
+    /// stale plan. It ends Partial; one the venue still cannot answer for
+    /// stays Interrupted and is asked again next time.
+    pub fn settle(&self, store: &dyn RunStore, venue: &dyn ExecutionVenue, run_id: &str) -> Result<RunRecord, String> {
+        let t0 = Instant::now();
+        let mut rec = store.load_run(run_id)?.ok_or_else(|| format!("no run {run_id}"))?;
+        if rec.status != RunStatus::Interrupted {
+            return Ok(rec);
+        }
+        let _lock = AccountLock::acquire(&rec.exchange_id)?;
+        let mode = Mode::parse(&rec.mode).ok_or_else(|| format!("run {run_id}: unknown mode {}", rec.mode))?;
+        let req = RunRequest {
+            run_id: rec.id.clone(),
+            owner: rec.owner.clone(),
+            exchange_id: rec.exchange_id.clone(),
+            mode,
+            quote: rec.quote.clone(),
+            target: rec.target.clone(),
+            reference_prices: rec.reference_prices.clone(),
+            data_fresh: true,
+            armed: true,
+            account_belongs: true,
+            close_date: rec.close_date.clone(),
+            signal: rec.signal.clone(),
+            initial_capital: None,
+            initial_holdings: None,
+            leverage: 1.0,
+            armed_rows: Vec::new(),
+        };
+        rec.notes.push(format!(
+            "settled at {} after its window: its orders were looked up and booked, the rest of its plan was not traded",
+            now_rfc3339()
+        ));
+        let caps = venue.capabilities();
+        let orders = store.orders(run_id)?;
+        let resumed_from = orders.len();
+        let mut x = Exec {
+            engine: self,
+            store,
+            venue,
+            req: &req,
+            rec,
+            orders,
+            holdings: Holdings::new(),
+            fees: BTreeMap::new(),
+            dusted: HashSet::new(),
+            direct_skipped: false,
+            perp: caps.perp && !caps.spot,
+            depth: 0,
+            resumed_from,
+            skipped: HashSet::new(),
+            refused: Vec::new(),
+        };
+        let outcome = x.settle_open_orders().and_then(|()| x.init_holdings());
+        let Exec { mut rec, holdings, .. } = x;
+        let (status, why) = match outcome {
+            Ok(()) => (RunStatus::Partial, None),
             Err(Stop(status, why)) => (status, Some(why)),
         };
         if status != RunStatus::Interrupted {
@@ -1050,6 +1122,14 @@ impl Exec<'_> {
                 format!("kill_switch: Stop all trading was turned on during the run; {leg} and the legs after it were not sent"),
             ));
         }
+        if self.req.mode == Mode::Live && !self.req.armed_rows.is_empty() {
+            if let Some(row) = self.store.disarmed(&self.req.armed_rows).map_err(|e| Stop(RunStatus::Failed, e))? {
+                return Err(Stop(
+                    RunStatus::GuardStopped,
+                    format!("armed: {row} was disarmed during the run; {leg} and the legs after it were not sent"),
+                ));
+            }
+        }
         let t = Instant::now();
         let book = self
             .venue
@@ -1076,7 +1156,7 @@ impl Exec<'_> {
         let value = qty * mid * quote_usd;
         let now = now_rfc3339();
         let day = now.get(..10).unwrap_or("").to_string();
-        let turnover = self.store.turnover(&self.req.exchange_id, &day).map_err(|e| Stop(RunStatus::Failed, e))?;
+        let turnover = self.store.turnover(&self.req.exchange_id, &day, self.req.mode.as_str()).map_err(|e| Stop(RunStatus::Failed, e))?;
         let pair = inst.pair();
         let checks = guards::order_guards(
             &self.engine.guards,
