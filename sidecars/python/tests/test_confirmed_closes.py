@@ -168,6 +168,44 @@ class ConfirmedFetcherTests(unittest.TestCase):
                 self.assertEqual(after.index[-1], last_open)
                 self.assertEqual(after.iloc[-1]["close"], 456)
 
+    def hourly(self, first, holes=()):
+        last_open = pd.Timestamp(NOW).tz_localize(None).floor("1h")
+        hours = pd.date_range(first, last_open - pd.Timedelta("1h"), freq="h")
+        for lo, hi in holes:
+            hours = hours[(hours < lo) | (hours >= hi)]
+        self.set_rows(hours)
+
+    def test_intraday_late_listing_and_old_holes_are_not_fetched_again(self):
+        # Listed on Aug 20 (the window starts Aug 1); the exchange has no bars for three hours on Aug 25.
+        start, end = dt.date(2026, 8, 1), NOW.date()
+        self.hourly("2026-08-20", holes=[("2026-08-25 03:00", "2026-08-25 06:00")])
+        first = self.fetch(start, end, "1h")
+        self.assertEqual(first.index[0], pd.Timestamp("2026-08-20"))
+        self.exchange.fetch_ohlcv.reset_mock()
+        pd.testing.assert_frame_equal(self.fetch(start, end, "1h"), first)
+        self.exchange.fetch_ohlcv.assert_not_called()
+
+    def test_a_recent_intraday_hole_is_asked_again(self):
+        start, end = dt.date(2026, 9, 1), NOW.date()
+        self.hourly("2026-09-01", holes=[("2026-09-22 03:00", "2026-09-22 06:00")])
+        self.fetch(start, end, "1h")
+        self.exchange.fetch_ohlcv.reset_mock()
+        self.fetch(start, end, "1h")
+        self.exchange.fetch_ohlcv.assert_called()
+
+    def test_an_intraday_fetch_with_an_error_is_not_remembered(self):
+        start, end = dt.date(2026, 8, 1), NOW.date()
+        self.hourly("2026-08-20")
+        good = self.exchange.fetch_ohlcv.side_effect
+        self.exchange.fetch_ohlcv.side_effect = RuntimeError("timeout")
+        self.fetch(start, end, "1h")
+        self.assertIsNone(self.cache.get_meta("ohlcv_intraday_asked_v1:sym:AAA:1h"))
+        self.assertIsNone(self.cache.get_meta("ohlcv_intraday_first_v1:sym:AAA:1h"))
+        self.assertGreater(self.fetcher._fetch_errors, 0)
+        self.exchange.fetch_ohlcv.side_effect = good
+        self.fetch(start, end, "1h")
+        self.assertIsNotNone(self.cache.get_meta("ohlcv_intraday_asked_v1:sym:AAA:1h"))
+
     def test_legacy_daily_partial_tail_is_refetched_even_after_a_long_gap(self):
         start, end = dt.date(2025, 1, 1), dt.date(2025, 1, 4)
         self.cache.upsert_ohlcv([OhlcvRow("sym:AAA", day.date(), 100, 100, 100, 999, 1, "test", False)
