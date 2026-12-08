@@ -74,3 +74,45 @@ test('a rule rewritten by the recurrence field is still the same rule', async ()
   assert.ok(!sameRecurrenceRule('FREQ=DAILY;COUNT=10', 'FREQ=DAILY;COUNT=5'))
   assert.ok(!sameRecurrenceRule('FREQ=DAILY', null))
 })
+
+// The store path a drag in the time grid takes once "Move which events?" is
+// answered (flow/pages/flow/index.vue → applyToSeries).
+test('a dragged instance moves alone, or the whole series by the same amount', async (t) => {
+  const { registerHooks } = await import('node:module')
+  const { ref, computed } = await import('vue')
+  const { createPinia, setActivePinia } = await import('pinia')
+  const { mockIPC, clearMocks } = await import('@tauri-apps/api/mocks')
+  registerHooks({ resolve(specifier, context, next) {
+    return next(specifier.startsWith('#plan/') ? new URL(`../modules/plan/app/${specifier.slice(6)}.ts`, import.meta.url).href : specifier, context)
+  } })
+  Object.assign(globalThis, { ref, computed, window: globalThis.window ?? {} })
+  const { useEventsStore } = await import('../modules/plan/app/stores/events.ts')
+
+  const calls = []
+  setActivePinia(createPinia())
+  mockIPC((command, args) => {
+    calls.push({ command, args })
+    if (command === 'plugin:plan|get_event') return { id: 'e', calendarId: 'c', title: 'Standup', ...series, tz: 'Europe/Berlin', rrule: 'FREQ=WEEKLY', color: null }
+    return true
+  })
+  t.after(clearMocks)
+  const store = useEventsStore()
+  const occ = { ...instance, eventId: 'e', occurrenceStart: instance.startsAt, isRecurring: true, rrule: 'FREQ=WEEKLY' }
+
+  await store.applyToSeries(occ, 'this', { startsAt: '2026-06-15T09:00:00.000Z', endsAt: '2026-06-15T09:15:00.000Z' })
+  const override = calls.find((c) => c.command === 'plugin:plan|override_occurrence')
+  assert.equal(override.args.kind, 'moved')
+  assert.equal(override.args.occurrenceStart, instance.startsAt)
+
+  calls.length = 0
+  await store.applyToSeries(occ, 'all', { startsAt: '2026-06-15T08:00:00.000Z', endsAt: '2026-06-15T08:15:00.000Z' })
+  let patch = calls.find((c) => c.command === 'plugin:plan|update_event').args.patch
+  assert.equal(patch.startsAt, '2026-01-05T09:00:00.000Z', 'the January start moves one hour, not to 15 June')
+
+  calls.length = 0
+  // A resize: the start stays, so the exceptions stay.
+  await store.applyToSeries(occ, 'all', { startsAt: '2026-06-15T07:00:00.000Z', endsAt: '2026-06-15T07:45:00.000Z' })
+  patch = calls.find((c) => c.command === 'plugin:plan|update_event').args.patch
+  assert.equal(patch.startsAt, undefined)
+  assert.equal(patch.endsAt, '2026-01-05T08:45:00.000Z')
+})
