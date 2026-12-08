@@ -420,6 +420,10 @@ impl LiveBroker {
     /// One IOC order. An error from the venue is looked up by client id
     /// before it counts — the order may have gone through.
     fn send(&self, order: &OrderRequest) -> Result<OrderReport, String> {
+        // A bot that was still starting when "Stop all trading" came in is not stopped by it: it sends nothing here.
+        if crate::execution::store::kill_switch_seen() {
+            return Err("\"Stop all trading\" is on: no order is sent.".into());
+        }
         match self.venue.place(order) {
             Ok(report) => Ok(report),
             Err(e) => match self.venue.query_by_client_id(&order.instrument, &order.client_order_id) {
@@ -493,7 +497,11 @@ impl LiveBroker {
             let report = match self.send(&order) {
                 Ok(report) => report,
                 Err(e) if reports.is_empty() => return Err(e),
-                Err(_) => break,
+                Err(e) => {
+                    // The fills so far stand; this order's outcome may be unknown: said, never swallowed.
+                    log::warn!(target: "algo", "{}: order {} after a partial fill failed: {e} (check the exchange)", self.label, order.client_order_id);
+                    break;
+                }
             };
             if report.status == OrderStatus::Rejected {
                 if !reports.is_empty() {

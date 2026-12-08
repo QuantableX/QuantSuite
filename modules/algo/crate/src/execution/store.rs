@@ -292,6 +292,14 @@ pub fn create_tables(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 /// "Stop all trading" (Automation 4/5).
+/// "Stop all trading" as this process last wrote or read it, for order paths without the database (a bot's
+/// broker): they check it before every order. Bots read the flag when they start, so it is current before any trades.
+static KILL_SWITCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn kill_switch_seen() -> bool {
+    KILL_SWITCH.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 pub fn set_kill_switch(conn: &Connection, on: bool) -> Result<(), String> {
     conn.execute(
         "INSERT INTO execution_flags (key, value) VALUES ('kill_switch', ?1)
@@ -299,7 +307,9 @@ pub fn set_kill_switch(conn: &Connection, on: bool) -> Result<(), String> {
         params![if on { "1" } else { "0" }],
     )
     .map(|_| ())
-    .map_err(db_err)
+    .map_err(db_err)?;
+    KILL_SWITCH.store(on, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
 }
 
 /// The owner's newest run for a close before `before` (Manual's runs carry
@@ -318,10 +328,13 @@ pub fn previous_run(conn: &Connection, owner: &str, before: &str) -> Result<Opti
 }
 
 pub fn kill_switch_on(conn: &Connection) -> Result<bool, String> {
-    conn.query_row("SELECT value FROM execution_flags WHERE key = 'kill_switch'", [], |r| r.get::<_, String>(0))
+    let on = conn
+        .query_row("SELECT value FROM execution_flags WHERE key = 'kill_switch'", [], |r| r.get::<_, String>(0))
         .optional()
         .map(|v| v.as_deref() == Some("1"))
-        .map_err(db_err)
+        .map_err(db_err)?;
+    KILL_SWITCH.store(on, std::sync::atomic::Ordering::SeqCst);
+    Ok(on)
 }
 
 impl RunStore for SqliteStore<'_> {

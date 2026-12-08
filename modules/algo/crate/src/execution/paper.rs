@@ -25,6 +25,8 @@ pub struct PaperVenue<'a> {
     pub fee_rate: f64,
     /// Extra slippage on top of the walked book price.
     pub slippage: f64,
+    /// Perp: the run's leverage. A long needs its margin (notional / leverage), as on the venue.
+    pub leverage: f64,
 }
 
 fn db_err(e: rusqlite::Error) -> String {
@@ -40,7 +42,13 @@ impl<'a> PaperVenue<'a> {
         fee_rate: f64,
         slippage: f64,
     ) -> Self {
-        Self { market, conn, owner: owner.to_string(), venue_key: venue_key.to_string(), fee_rate, slippage }
+        Self { market, conn, owner: owner.to_string(), venue_key: venue_key.to_string(), fee_rate, slippage, leverage: 1.0 }
+    }
+
+    /// Perp at `leverage` (1x and below count as 1x).
+    pub fn with_leverage(mut self, leverage: f64) -> Self {
+        self.leverage = leverage.max(1.0);
+        self
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, String> {
@@ -259,8 +267,10 @@ impl PaperVenue<'_> {
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(db_err)?;
         let report = if report.filled_qty > 0.0 {
+            // A perp long is margined: it needs notional / leverage, not the whole notional (live takes it).
+            let margin = if self.perp() { self.leverage.max(1.0) } else { 1.0 };
             let (have, need, asset) = match order.side {
-                Side::Buy => (Self::balance(&tx, &self.owner, &self.venue_key, &quote)?, report.quote_amount + report.fee_amount, &quote),
+                Side::Buy => (Self::balance(&tx, &self.owner, &self.venue_key, &quote)?, report.quote_amount / margin + report.fee_amount, &quote),
                 Side::Sell => (Self::balance(&tx, &self.owner, &self.venue_key, &base)?, report.filled_qty, &base),
             };
             // On perp a sell opens or adds to a short; the books carry it.

@@ -53,7 +53,12 @@ pub fn attribute(p: &FundingPayment, holders: &[Holder]) -> Vec<(usize, f64)> {
 /// The Manual systems holding coins on an account (their books).
 pub fn system_holders(conn: &Connection, exchange_id: &str, quote: &str) -> Result<Vec<Holder>, String> {
     let mut stmt = conn
-        .prepare("SELECT owner, asset, qty FROM execution_holdings WHERE exchange_id = ?1 AND asset != ?2")
+        // Real payments go to real books: paper owners (`paper:system:*`, `fund:paper-*`) and the pools (empty between
+        // runs) hold nothing on the venue.
+        .prepare(
+            "SELECT owner, asset, qty FROM execution_holdings WHERE exchange_id = ?1 AND asset != ?2
+             AND owner NOT LIKE 'paper:%' AND owner NOT LIKE 'fund:paper-%' AND owner NOT LIKE 'pool:%'",
+        )
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(params![exchange_id, quote], |r| {
