@@ -19,6 +19,8 @@ export interface MemoryMeta {
   managed: boolean
   preview?: string
   quality?: MemoryQuality
+  /** The file's content hash: update_memory refuses a save from an older one. */
+  revision?: string
 }
 
 export interface MemoryQuality {

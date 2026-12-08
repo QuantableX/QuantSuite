@@ -231,7 +231,9 @@ fn write_vault_file(state: &AppState, path: &Path, text: &str) -> Result<(), Str
         fs::create_dir_all(parent).map_err(|e| format!("Create {}: {e}", parent.display()))?;
     }
     state.self_writes.mark(path);
-    fs::write(path, text).map_err(|e| format!("Write {}: {e}", path.display()))
+    // Temp file + rename: a crash mid-write leaves the old note, never an
+    // empty or half-written one.
+    qs_core::paths::write_atomic(path, text.as_bytes()).map_err(|e| format!("Write {}: {e}", path.display()))
 }
 
 fn read_vault_file(path: &Path) -> Result<String, String> {
@@ -287,6 +289,21 @@ fn frontmatter_for_write(existing: Option<Map<String, Value>>, id: &str, created
     map.insert("updated".to_string(), json!(now_iso()));
     map
 }
+
+/// A frontmatter block that is there but does not parse into a mapping. Its
+/// keys cannot be merged into a fresh map, so a body write keeps the block
+/// byte for byte, and a write that would have to change it refuses.
+fn unparsed_frontmatter(yaml: Option<&str>) -> Option<&str> {
+    yaml.filter(|y| !y.trim().is_empty() && vault::parse_frontmatter(y).is_none())
+}
+
+/// A body under a frontmatter block kept exactly as the file had it.
+fn compose_raw(yaml: &str, body: &str) -> String {
+    format!("---\n{yaml}---\n\n{}\n", body.trim_start_matches(['\r', '\n']).trim_end())
+}
+
+const UNPARSED_FRONTMATTER: &str =
+    "The memory's frontmatter does not parse as YAML, so its fields cannot be changed. Fix the header in the file first.";
 
 struct NewMemory<'a> {
     title: &'a str,
@@ -605,26 +622,7 @@ fn save_body(
     frontmatter: Option<Map<String, Value>>,
     body: &str,
 ) -> Result<MemoryMeta, String> {
-    let vault = scope_vault_dir(state, &meta.scope)?;
-    let abs = vault.join(&meta.rel_path);
-    let mut fm = frontmatter_for_write(frontmatter, &meta.id, &meta.created_at);
-    let saved = {
-        let conn = state.db.lock().map_err(|e| format!("Lock db: {e}"))?;
-        let original = read_vault_file(&abs)?;
-        if format!("{:016x}", vault::fnv1a64(&original)) != meta.revision {
-            return Err("Memory changed during this write. Reload and retry to preserve concurrent edits.".into());
-        }
-        // Reviewing yesterday's text does not verify today's edit.
-        if vault::split_frontmatter(&original).1 != body {
-            let mut q = quality::from_value(fm.get("quality"), &meta.id);
-            q.reviewed = false;
-            q.last_verified = None;
-            fm.insert("quality".into(), json!(q));
-        }
-        write_vault_file(state, &abs, &vault::compose(&fm, body))?;
-        let id = index_file(&conn, &vault, &abs, &meta.scope)?;
-        require_meta(&conn, &id, None)?
-    };
+    let saved = write_body(state, meta, frontmatter, body)?;
     mirror(&saved);
     publish(
         app,
@@ -632,6 +630,39 @@ fn save_body(
         json!({ "id": saved.id, "title": saved.title, "scope": saved.scope }),
     );
     Ok(saved)
+}
+
+/// [`save_body`] without the announcements: stamp, write, re-index.
+fn write_body(state: &AppState, meta: &MemoryMeta, frontmatter: Option<Map<String, Value>>, body: &str) -> Result<MemoryMeta, String> {
+    let vault = scope_vault_dir(state, &meta.scope)?;
+    let abs = vault.join(&meta.rel_path);
+    {
+        let conn = state.db.lock().map_err(|e| format!("Lock db: {e}"))?;
+        let original = read_vault_file(&abs)?;
+        if format!("{:016x}", vault::fnv1a64(&original)) != meta.revision {
+            return Err(CHANGED_ELSEWHERE.into());
+        }
+        let (original_yaml, original_body) = vault::split_frontmatter(&original);
+        let text = match (unparsed_frontmatter(original_yaml), frontmatter) {
+            // Only the body changes; the header the parser cannot read stays.
+            (Some(raw), None) => compose_raw(raw, body),
+            (Some(_), Some(_)) => return Err(UNPARSED_FRONTMATTER.into()),
+            (None, frontmatter) => {
+                let mut fm = frontmatter_for_write(frontmatter, &meta.id, &meta.created_at);
+                // Reviewing yesterday's text does not verify today's edit.
+                if original_body != body {
+                    let mut q = quality::from_value(fm.get("quality"), &meta.id);
+                    q.reviewed = false;
+                    q.last_verified = None;
+                    fm.insert("quality".into(), json!(q));
+                }
+                vault::compose(&fm, body)
+            }
+        };
+        write_vault_file(state, &abs, &text)?;
+        let id = index_file(&conn, &vault, &abs, &meta.scope)?;
+        require_meta(&conn, &id, None)
+    }
 }
 
 /// A memory as a write sees it: its meta, its file's frontmatter, its body.
@@ -660,12 +691,28 @@ fn update_memory(
     identifier: String,
     body: String,
     scope: Option<String>,
+    revision: Option<String>,
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<MemoryMeta, String> {
     let (meta, fm, _) = load_for_write(&state, &app, &identifier, scope.as_deref())?;
+    check_revision(&meta, revision.as_deref())?;
     save_body(&state, &app, &meta, fm, &body)
 }
+
+/// The editor names the revision its text was loaded from. A save over a
+/// file that changed since (an agent appended, another window saved) would
+/// silently undo that change, so it is refused and the editor reloads.
+fn check_revision(meta: &MemoryMeta, expected: Option<&str>) -> Result<(), String> {
+    match expected.map(str::trim).filter(|r| !r.is_empty()) {
+        Some(expected) if expected != meta.revision => Err(STALE_REVISION.into()),
+        _ => Ok(()),
+    }
+}
+
+const CHANGED_ELSEWHERE: &str = "Memory changed during this write. Reload and retry to preserve concurrent edits.";
+/// The editor matches this text (modules/memory/app/stores/vault.ts).
+const STALE_REVISION: &str = "Memory changed since it was opened. Reload it to see the other change before editing again.";
 
 #[tauri::command(async)]
 fn append_memory(
@@ -742,13 +789,28 @@ fn rename_memory(
         let arc = db(&state);
         let conn = arc.lock().map_err(|e| format!("Lock db: {e}"))?;
         let meta = require_meta(&conn, &identifier, hint.as_deref())?;
-        let vault = scope_vault_dir(&state, &meta.scope)?;
+        rename_in_vault(&state, &conn, &meta, &new_title)?
+    };
+    mirror(&renamed);
+    publish(
+        &app,
+        "memory.note.updated",
+        json!({ "id": renamed.id, "title": renamed.title, "scope": renamed.scope, "renamed": true }),
+    );
+    Ok(renamed)
+}
+
+/// The rename itself: new file, the index row moved along, every link to the
+/// old title rewritten.
+fn rename_in_vault(state: &AppState, conn: &Connection, meta: &MemoryMeta, new_title: &str) -> Result<MemoryMeta, String> {
+    {
+        let vault = scope_vault_dir(state, &meta.scope)?;
         let old_abs = vault.join(&meta.rel_path);
         let old_title = meta.title.clone();
 
         // New filename beside the old one (same subfolder), collision-safe.
         let dir = Path::new(&meta.rel_path).parent().unwrap_or_else(|| Path::new(""));
-        let base = vault::slugify(&new_title);
+        let base = vault::slugify(new_title);
         let slug = vault::unique_slug(&base, |candidate| {
             let candidate_path = vault.join(dir).join(format!("{candidate}.md"));
             candidate_path.exists() && candidate_path != old_abs
@@ -757,24 +819,31 @@ fn rename_memory(
 
         let text = read_vault_file(&old_abs)?;
         let (yaml, body) = vault::split_frontmatter(&text);
-        let fm = frontmatter_for_write(yaml.and_then(vault::parse_frontmatter), &meta.id, &meta.created_at);
-        let new_body = vault::replace_h1(body, &new_title);
-        write_vault_file(&state, &new_abs, &vault::compose(&fm, &new_body))?;
+        let new_body = vault::replace_h1(body, new_title);
+        let new_text = match unparsed_frontmatter(yaml) {
+            Some(raw) => compose_raw(raw, &new_body),
+            None => {
+                let fm = frontmatter_for_write(yaml.and_then(vault::parse_frontmatter), &meta.id, &meta.created_at);
+                vault::compose(&fm, &new_body)
+            }
+        };
+        write_vault_file(state, &new_abs, &new_text)?;
         if new_abs != old_abs {
             state.self_writes.mark(&old_abs);
             fs::remove_file(&old_abs).map_err(|e| format!("Remove {}: {e}", old_abs.display()))?;
+            index::move_row(conn, &meta.id, &index::rel_path_of(&vault, &new_abs))?;
         }
-        let id = index_file(&conn, &vault, &new_abs, &meta.scope)?;
+        let id = index_file(conn, &vault, &new_abs, &meta.scope)?;
 
         // Every memory pointing at the old name follows along — Obsidian's
         // rename behaviour, without which a rename silently orphans links.
         // Sources may live in ANY scope: a workspace memory can point at a
         // general one via the fallback, so the unresolved sweep is global.
-        let sources: Vec<String> = index::backlinks(&conn, &id)?
+        let sources: Vec<String> = index::backlinks(conn, &id)?
             .into_iter()
             .map(|b| b.id)
             .chain(
-                index::unresolved(&conn, None)?
+                index::unresolved(conn, None)?
                     .into_iter()
                     .filter(|u| {
                         u.target.to_lowercase() == old_title.to_lowercase()
@@ -785,12 +854,12 @@ fn rename_memory(
             .filter(|source| *source != id)
             .collect();
         for source in sources {
-            let Some(source_meta) = index::get_by_identifier(&conn, &source, None)? else { continue };
-            let source_vault = scope_vault_dir(&state, &source_meta.scope)?;
+            let Some(source_meta) = index::get_by_identifier(conn, &source, None)? else { continue };
+            let source_vault = scope_vault_dir(state, &source_meta.scope)?;
             let source_abs = source_vault.join(&source_meta.rel_path);
             let Ok(text) = read_vault_file(&source_abs) else { continue };
             let (yaml, body) = vault::split_frontmatter(&text);
-            let (rewritten, changed) = vault::rewrite_links(body, &old_title, &new_title);
+            let (rewritten, changed) = vault::rewrite_links(body, &old_title, new_title);
             if changed == 0 {
                 continue;
             }
@@ -798,19 +867,12 @@ fn rename_memory(
                 Some(yaml) => format!("---\n{yaml}---\n\n{rewritten}"),
                 None => rewritten,
             };
-            write_vault_file(&state, &source_abs, &out)?;
-            index_file(&conn, &source_vault, &source_abs, &source_meta.scope)?;
+            write_vault_file(state, &source_abs, &out)?;
+            index_file(conn, &source_vault, &source_abs, &source_meta.scope)?;
         }
-        index::resolve_links(&conn)?;
-        require_meta(&conn, &id, None)?
-    };
-    mirror(&renamed);
-    publish(
-        &app,
-        "memory.note.updated",
-        json!({ "id": renamed.id, "title": renamed.title, "scope": renamed.scope, "renamed": true }),
-    );
-    Ok(renamed)
+        index::resolve_links(conn)?;
+        require_meta(conn, &id, None)
+    }
 }
 
 #[tauri::command(async)]
@@ -885,6 +947,13 @@ fn list_trash(
     Ok(out)
 }
 
+/// A bare file name in the trash folder. `trash.join` leaves the folder for a
+/// separator, a drive-relative name (`C:x.md` is relative to the process's
+/// directory on C:) or a stream (`x.md:s`), so a `:` is refused as well.
+fn is_trash_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && !name.contains(['/', '\\', ':'])
+}
+
 #[tauri::command(async)]
 fn restore_memory(
     file_name: String,
@@ -892,7 +961,7 @@ fn restore_memory(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<MemoryMeta, String> {
-    if file_name.contains(['/', '\\']) || file_name.starts_with('.') {
+    if !is_trash_name(&file_name) {
         return Err("Not a trash file name".into());
     }
     let (sc, vault) = write_scope(&app, &state, scope.as_deref())?;
@@ -1333,6 +1402,9 @@ fn describe_base(
     let (ws, vault) = base_workspace(&app, &state, scope.as_deref())?;
     let root = PathBuf::from(&ws.path);
     let rel = base::normalize_rel(&path, &root);
+    if !base::inside_workspace(&rel) {
+        return Err(format!("{path} is not a path inside {}", ws.path));
+    }
     let target = if rel == base::ROOT { root.clone() } else { root.join(&rel) };
     let (result, saved) = {
         let arc = db(&state);
@@ -1942,5 +2014,91 @@ mod tests {
 
         fs::remove_dir_all(&workspace).unwrap();
         fs::remove_dir_all(&vault).unwrap();
+    }
+
+    fn new_memory<'a>(title: &'a str, body: &'a str) -> NewMemory<'a> {
+        NewMemory { title, body: Some(body), tags: Vec::new(), kind: None, author: None }
+    }
+
+    /// A rename keeps the memory's id, leaves no row behind at the old path,
+    /// and rewrites `[[Old]]` links — they used to resolve to that ghost row.
+    #[test]
+    fn a_rename_keeps_the_id_and_rewrites_the_links() {
+        let vault = temp_dir("rename");
+        let state = test_state(&vault);
+        let conn = state.db.lock().unwrap();
+        let old = create_in_vault(&conn, &state, &vault, GENERAL_SCOPE, &new_memory("Old Name", "About things.")).unwrap();
+        let linker = create_in_vault(&conn, &state, &vault, GENERAL_SCOPE, &new_memory("Linker", "See [[Old Name]] for more.")).unwrap();
+        let meta = require_meta(&conn, &old.id, None).unwrap();
+
+        let renamed = rename_in_vault(&state, &conn, &meta, "New Name").unwrap();
+        assert_eq!(renamed.id, old.id, "the frontmatter id stays the memory's");
+        assert_eq!(renamed.rel_path, "new-name.md");
+        assert!(!vault.join("old-name.md").exists());
+        assert!(index::get_by_identifier(&conn, "Old Name", None).unwrap().is_none(), "no ghost row at the old path");
+        let linker_text = fs::read_to_string(vault.join(&linker.rel_path)).unwrap();
+        assert!(linker_text.contains("See [[New Name]] for more."), "{linker_text}");
+        let backlinks = index::backlinks(&conn, &renamed.id).unwrap();
+        assert!(backlinks.iter().any(|b| b.id == linker.id), "the link follows the rename");
+        drop(conn);
+        fs::remove_dir_all(&vault).unwrap();
+    }
+
+    /// A header the YAML parser cannot read is kept byte for byte by a body
+    /// write; a write that would have to change it refuses.
+    #[test]
+    fn an_unparsable_frontmatter_survives_a_body_write() {
+        let vault = temp_dir("frontmatter");
+        let state = test_state(&vault);
+        let header = "id: [broken\nsource: the operator's notes\n";
+        touch(&vault, "broken.md", &format!("---\n{header}---\n\n# Broken\n\nOld body.\n"));
+        let conn = state.db.lock().unwrap();
+        let id = index_file(&conn, &vault, &vault.join("broken.md"), GENERAL_SCOPE).unwrap();
+        let meta = require_meta(&conn, &id, None).unwrap();
+        drop(conn);
+
+        let saved = write_body(&state, &meta, None, "# Broken\n\nNew body.").unwrap();
+        let text = fs::read_to_string(vault.join("broken.md")).unwrap();
+        assert_eq!(text, format!("---\n{header}---\n\n# Broken\n\nNew body.\n"));
+        assert_eq!(write_body(&state, &saved, Some(Map::new()), "# Broken\n\nx").unwrap_err(), UNPARSED_FRONTMATTER);
+        assert_eq!(fs::read_to_string(vault.join("broken.md")).unwrap(), text, "a refused write changes nothing");
+
+        // A rename keeps it too.
+        let conn = state.db.lock().unwrap();
+        let renamed = rename_in_vault(&state, &conn, &saved, "Mended").unwrap();
+        let renamed_text = fs::read_to_string(vault.join(&renamed.rel_path)).unwrap();
+        assert!(renamed_text.starts_with(&format!("---\n{header}---\n\n# Mended")), "{renamed_text}");
+        drop(conn);
+        fs::remove_dir_all(&vault).unwrap();
+    }
+
+    /// The editor's autosave names the revision it loaded; an agent's append
+    /// in between makes it stale, and the save is refused instead of undoing
+    /// the append.
+    #[test]
+    fn a_save_from_a_stale_revision_is_refused() {
+        let vault = temp_dir("revision");
+        let state = test_state(&vault);
+        let created = {
+            let conn = state.db.lock().unwrap();
+            create_in_vault(&conn, &state, &vault, GENERAL_SCOPE, &new_memory("Shared", "First.")).unwrap()
+        };
+        let opened = created.revision.clone();
+        // An agent appends.
+        let appended = write_body(&state, &created, None, "# Shared\n\nFirst.\n\nAn agent's fact.").unwrap();
+        assert_ne!(appended.revision, opened);
+        assert_eq!(check_revision(&appended, Some(&opened)).unwrap_err(), STALE_REVISION);
+        assert!(check_revision(&appended, Some(&appended.revision)).is_ok());
+        assert!(check_revision(&appended, None).is_ok(), "agents without a revision replace as before");
+        fs::remove_dir_all(&vault).unwrap();
+    }
+
+    #[test]
+    fn only_bare_names_come_back_from_the_trash() {
+        assert!(is_trash_name("old-note.md"));
+        assert!(is_trash_name("old note (2).md"));
+        for bad in ["", ".hidden.md", "../x.md", "a/b.md", "a\\b.md", "C:x.md", "C:\\x.md", "x.md:stream"] {
+            assert!(!is_trash_name(bad), "{bad:?}");
+        }
     }
 }

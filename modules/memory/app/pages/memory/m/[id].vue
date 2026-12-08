@@ -10,7 +10,7 @@
 import { inActiveKeepAliveTree } from '@quantsuite/core'
 import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { useAppStore } from '#memory/stores/app'
-import { useVaultStore } from '#memory/stores/vault'
+import { isStaleRevision, useVaultStore } from '#memory/stores/vault'
 import {
   ensureWikilinkCompletion,
   renderWikilinks,
@@ -30,6 +30,11 @@ const missing = ref(false)
 const renaming = ref(false)
 const renameValue = ref('')
 const loadedId = ref<string | null>(null)
+/** The file revision the buffer was loaded from (or last saved as): the
+ *  save names it, so it cannot overwrite a change made since. */
+const loadedRevision = ref<string | null>(null)
+/** The file changed under the buffer — saving would undo that change. */
+const stale = ref(false)
 const saveError = ref('')
 const loadError = ref('')
 const saving = ref(false)
@@ -59,8 +64,11 @@ async function load(ident: string) {
     missing.value = !doc
     if (doc) {
       loadedId.value = doc.meta.id
+      loadedRevision.value = doc.revision ?? null
       body.value = doc.body
       dirty.value = false
+      stale.value = false
+      saveError.value = ''
     }
   } catch (error) { if (request === loadRequest) loadError.value = String(error) }
 }
@@ -94,12 +102,18 @@ function doSave(): Promise<boolean> {
     const id = loadedId.value
     saving.value = true
     saveError.value = ''
+    stale.value = false
     try {
-      const saved = await vault.saveBody(id, value)
+      const saved = await vault.saveBody(id, value, loadedRevision.value)
       if (!saved) throw new Error('Memory was not saved.')
+      if (loadedId.value === id) loadedRevision.value = saved.revision ?? null
       if (loadedId.value === id && body.value === value) dirty.value = false
       return !dirty.value
-    } catch (error) { saveError.value = String(error); return false }
+    } catch (error) {
+      stale.value = isStaleRevision(error)
+      saveError.value = String(error)
+      return false
+    }
     finally { saving.value = false }
   })
   return saveQueue
@@ -111,6 +125,17 @@ async function flushSave() {
     saveTimer = null
   }
   return doSave()
+}
+
+/** After a refused save: drop the buffer and show the file as it is now. */
+async function reloadFromFile() {
+  if (dirty.value && !confirm('Reload this memory? Your unsaved edits here are replaced by the current file.')) return
+  if (saveTimer) {
+    clearTimeout(saveTimer)
+    saveTimer = null
+  }
+  dirty.value = false
+  await load(identifier.value)
 }
 
 onBeforeRouteLeave(() => flushSave())
@@ -154,6 +179,9 @@ async function submitRename() {
   const renamed = await vault.rename(m.id, title)
   if (renamed) {
     body.value = vault.activeDoc?.body ?? body.value
+    // The rename rewrote the file (new heading); the id stays, so the route
+    // may not change and reload — take the new revision here.
+    loadedRevision.value = vault.activeDoc?.revision ?? renamed.revision ?? null
     void router.replace(`/memory/m/${renamed.id}`)
   }
 }
@@ -171,7 +199,8 @@ async function removeMemory() {
 <template>
   <div class="qm-editor-page">
     <p v-if="loadError" class="qm-editor-error" role="alert">{{ loadError }} <button @click="load(identifier)">Retry</button></p>
-    <p v-if="saveError" class="qm-editor-error" role="alert">Not saved: {{ saveError }} <button @click="flushSave">Retry save</button></p>
+    <p v-if="stale" class="qm-editor-error" role="alert">Not saved: this memory changed since you opened it (an agent or another window wrote to it). <button @click="reloadFromFile">Reload</button></p>
+    <p v-else-if="saveError" class="qm-editor-error" role="alert">Not saved: {{ saveError }} <button @click="flushSave">Retry save</button></p>
     <div v-if="missing" class="qm-missing">
       <p>No memory matches "{{ identifier }}".</p>
       <button class="qm-btn" @click="router.push('/memory')">Back to the vault</button>
