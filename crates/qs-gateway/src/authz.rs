@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::path::{Component, Path};
+use std::path::{Component, Path, Prefix};
 use std::sync::OnceLock;
 
 /// What a paired device may do.
@@ -259,13 +259,16 @@ pub fn check_data(manifest: &Manifest, cmd: &str, args: &Value) -> Result<(), St
     }
 }
 
-/// Calls that write a file into a folder the caller names: from another
-/// device only into the transfers folder (§6.5), where the device fetches the
-/// result — never beside the server's own files. `transfers` is `None` when
-/// the server offers no files.
+/// Calls that write a file into a folder the caller names, or read one it
+/// names: from another device only inside the transfers folder (§6.5), where
+/// the device puts its uploads and fetches results — never the server's own
+/// files. `transfers` is `None` when the server offers no files.
 pub fn check_paths(transfers: Option<&Path>, cmd: &str, args: &Value) -> Result<(), String> {
-    let dest = match cmd {
-        "plugin:qs|bundle_export" => arg(args, &["dest_dir"]).unwrap_or_default(),
+    let (dest, reads) = match cmd {
+        "plugin:qs|bundle_export" => (arg(args, &["dest_dir"]).unwrap_or_default(), false),
+        // An imported research report is read from the server's disk, with the CSV files beside it, and kept
+        // for research_read: from another device only a report uploaded into the transfers folder.
+        "plugin:script|research_import" => (arg(args, &["source"]).unwrap_or_default(), true),
         _ => return Ok(()),
     };
     let Some(transfers) = transfers else {
@@ -274,14 +277,22 @@ pub fn check_paths(transfers: Option<&Path>, cmd: &str, args: &Value) -> Result<
     if inside(transfers, Path::new(dest)) {
         Ok(())
     } else {
-        Err(format!("From another device, {cmd} writes only into the server's transfers folder ({})", transfers.display()))
+        let how = if reads { "reads only from" } else { "writes only into" };
+        Err(format!("From another device, {cmd} {how} the server's transfers folder ({})", transfers.display()))
     }
 }
 
 /// Whether `path` lies in `folder`, after resolving the links on the part of
 /// it that exists. Relative paths and `..` never count.
 fn inside(folder: &Path, path: &Path) -> bool {
-    if !path.is_absolute() || path.components().any(|c| !matches!(c, Component::Normal(_) | Component::RootDir | Component::Prefix(_))) {
+    // Decided before the disk is touched: a network share (`\\host\share`, `//host/share`) or a device path
+    // (`\\?\`, `\\.\`) is refused as typed — looking it up would already send the server's login to that host.
+    let plain = |c: Component| match c {
+        Component::Normal(_) | Component::RootDir => true,
+        Component::Prefix(p) => matches!(p.kind(), Prefix::Disk(_)),
+        _ => false,
+    };
+    if !path.is_absolute() || !path.components().all(plain) {
         return false;
     }
     let _ = std::fs::create_dir_all(folder);
@@ -434,6 +445,26 @@ pub(crate) mod tests {
         assert!(check_paths(Some(&transfers), "plugin:qs|bundle_export", &serde_json::json!({})).is_err(), "no folder named");
         assert!(check_paths(None, "plugin:qs|bundle_export", &serde_json::json!({ "dest_dir": transfers })).is_err());
         assert!(check_paths(None, "plugin:notes|list_notes", &serde_json::json!({})).is_ok(), "other calls carry no paths");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A research report is read from the server's disk (and the CSV files beside it): from another device only
+    /// one uploaded into the transfers folder. Network shares and device paths are refused before any lookup.
+    #[test]
+    fn a_report_import_from_another_device_reads_only_the_transfers_folder() {
+        let dir = std::env::temp_dir().join(format!("qs-authz-import-{}", std::process::id()));
+        let transfers = dir.join("transfers");
+        std::fs::create_dir_all(&transfers).unwrap();
+        let import = |source: &Path| check_paths(Some(&transfers), "plugin:script|research_import", &serde_json::json!({ "source": source }));
+        assert!(import(&transfers.join("report.html")).is_ok());
+        assert!(import(&dir.join("Documents").join("report.html")).is_err(), "the server's own files");
+        assert!(import(&transfers.join("..").join("report.html")).is_err());
+        let err = import(&dir.join("report.html")).unwrap_err();
+        assert!(err.contains("reads only from"), "{err}");
+        for share in [r"\\host\share\transfers\report.html", "//host/share/report.html", r"\\?\UNC\host\share\r.html", r"\\.\pipe\r.html"] {
+            assert!(import(Path::new(share)).is_err(), "{share}");
+            assert!(!inside(&transfers, Path::new(share)), "{share}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
