@@ -533,6 +533,10 @@ class BacktestEngine:
                     pass
 
         loaded = self._load(config, as_of, notes, _tick)
+        if loaded.failed:
+            # Never silently: a coin whose candles could not load can be neither compared nor picked.
+            notes.append(f"Skipped (candles failed to load): {', '.join(sorted(set(loaded.failed)))}. "
+                         "This result leaves them out; run it again to include them.")
         universe = loaded.universe
         if loaded.coins_missing:
             return BacktestResult(
