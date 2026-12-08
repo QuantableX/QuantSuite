@@ -88,6 +88,9 @@ SKIP_DIRS: set[str] = {
     "vendor",
     "Pods",
     ".terraform",
+    # QuantSuite's agent worktrees: full copies of the repository on other
+    # agents' branches, not this checkout's code.
+    ".qs-worktrees",
 }
 
 # File extensions to skip (binary / non-code)
@@ -249,19 +252,20 @@ def format_file_path(path: str, root: str) -> str:
         return path
 
 
-def is_index_stale(codebase_path: str, last_indexed_ts: int, indexed_file_count: int, filter_mode: str = "everything") -> bool:
+def is_index_stale(codebase_path: str, last_indexed_ts: int, indexed_paths: set[str], filter_mode: str = "everything") -> bool:
     """Quick check: are any files newer than last_indexed_ts?
 
     Returns True on first stale file found (fast bail-out).
-    Also returns True if file count changed (new/deleted files).
+    Also returns True if the set of files changed (new, deleted, renamed or
+    moved files: a rename keeps the count and the mtime).
     """
     try:
         current_files = walk_codebase(codebase_path, filter_mode=filter_mode)
     except (ValueError, OSError):
         return False
 
-    # File count changed → new or deleted files
-    if len(current_files) != indexed_file_count:
+    # Different paths → new, deleted, renamed or moved files
+    if set(current_files) != indexed_paths:
         return True
 
     # Check mtimes — bail on first stale file

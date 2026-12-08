@@ -139,6 +139,10 @@ def _run_index(args) -> dict:
 
     filter_mode = getattr(args, "filter", "everything") or "everything"
     set_meta(conn, "filter_mode", filter_mode)
+    # Stamp the run with the time it STARTED: a file edited while the run is
+    # going (after its hash was taken) is then newer than the stamp, and the
+    # next staleness check refreshes it.
+    run_started = str(int(time.time()))
     all_files = walk_codebase(path, filter_mode=filter_mode)
     if not all_files:
         conn.close()
@@ -206,12 +210,11 @@ def _run_index(args) -> dict:
             if len(error_details) < 3:
                 error_details.append(f"{format_file_path(file_path, path)}: {e}")
 
-    now = str(int(time.time()))
-    set_meta(conn, "last_indexed", now)
+    set_meta(conn, "last_indexed", run_started)
     if do_structural:
-        set_meta(conn, "structural_indexed_at", now)
+        set_meta(conn, "structural_indexed_at", run_started)
     if do_semantic:
-        set_meta(conn, "semantic_indexed_at", now)
+        set_meta(conn, "semantic_indexed_at", run_started)
     conn.commit()
     conn.close()
 
@@ -271,7 +274,7 @@ def _auto_refresh_if_stale(codebase_name: str, semantic: bool = False) -> dict |
         conn.close()
         return None
 
-    file_count = conn.execute("SELECT COUNT(*) as cnt FROM files").fetchone()["cnt"]
+    indexed_paths = {row["file_path"] for row in conn.execute("SELECT file_path FROM files")}
     hash_column = "semantic_hash" if semantic else "structural_hash"
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(files)")}
     pending = hash_column not in columns or bool(conn.execute(
@@ -284,7 +287,7 @@ def _auto_refresh_if_stale(codebase_name: str, semantic: bool = False) -> dict |
     except ValueError:
         return None
 
-    if not pending and not is_index_stale(codebase_path, last_indexed_ts, file_count, filter_mode):
+    if not pending and not is_index_stale(codebase_path, last_indexed_ts, indexed_paths, filter_mode):
         return None
 
     # Stale — do incremental structural re-index
