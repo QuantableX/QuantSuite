@@ -163,3 +163,32 @@ test('manual logging, editing and deletion still work after migration', () => {
   assert.equal(storage.get(key), '[]')
   assert.equal(store.trades.length, 0)
 })
+
+test('a cleared fee or exit field saves numbers, not empty strings', () => {
+  const { store } = setup('[]')
+  store.loadFromStorage()
+  const { id, pnl, pnlPercent, createdAt, updatedAt, ...input } = realTrade()
+
+  // Closing with the extra-fees input cleared: v-model.number hands over ''.
+  const open = store.addTrade({ ...input, exit: null, fees: 5, status: 'open' })
+  store.closeTrade(open.id, input.entry * 1.1, '')
+  const closed = store.trades.find(t => t.id === open.id)
+  assert.equal(closed.fees, 5)
+  assert.equal(typeof closed.fees, 'number')
+  assert.equal(typeof closed.pnl, 'number')
+
+  // Editing with Fees cleared, then reopening by clearing Exit.
+  store.updateTrade(open.id, { fees: '' })
+  assert.equal(store.trades.find(t => t.id === open.id).fees, 0)
+  store.updateTrade(open.id, { exit: '' })
+  const reopened = store.trades.find(t => t.id === open.id)
+  assert.equal(reopened.exit, null)
+  assert.equal(reopened.pnl, null)
+  assert.equal(reopened.status, 'open')
+
+  // A new trade logged with both fields cleared.
+  const added = store.addTrade({ ...input, exit: '', fees: '', status: 'open' })
+  assert.equal(added.exit, null)
+  assert.equal(added.fees, 0)
+  assert.equal(added.pnl, null)
+})

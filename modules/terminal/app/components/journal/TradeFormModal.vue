@@ -58,12 +58,18 @@ function removeTag(tag: string) {
   form.tags = form.tags.filter(t => t !== tag)
 }
 
+/** `v-model.number` leaves '' in a cleared input: that is no number. */
+function numberOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
 function validate(): boolean {
   errors.value = {}
+  const exit = numberOrNull(form.exit)
   if (!form.pair) errors.value.pair = 'Required'
   if (!form.entry || form.entry <= 0) errors.value.entry = 'Valid price required'
   if (!form.size || form.size <= 0) errors.value.size = 'Valid size required'
-  if (form.exit !== null && form.exit <= 0) errors.value.exit = 'Valid price required'
+  if (exit !== null && exit <= 0) errors.value.exit = 'Valid price required'
   return Object.keys(errors.value).length === 0
 }
 
@@ -75,13 +81,15 @@ function validateClose(): boolean {
 
 function handleSave() {
   if (!validate()) return
-  const status = form.exit !== null ? 'closed' : 'open'
-  emit('save', { ...form, status })
+  // A cleared Exit reopens the trade; a cleared Fees field is no fee.
+  const exit = numberOrNull(form.exit)
+  const status = exit !== null ? 'closed' : 'open'
+  emit('save', { ...form, exit, fees: numberOrNull(form.fees) ?? 0, status })
 }
 
 function handleClose() {
   if (!validateClose()) return
-  emit('closeTrade', closeExitPrice.value!, closeExtraFees.value)
+  emit('closeTrade', closeExitPrice.value!, numberOrNull(closeExtraFees.value) ?? 0)
 }
 
 function onOverlayClick(e: MouseEvent) {
