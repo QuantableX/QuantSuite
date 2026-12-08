@@ -88,19 +88,25 @@ pub(crate) fn validate(fund: &Value, known: impl Fn(&str) -> bool, new_id: Strin
         chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").map_err(|_| format!("The {what} must be a date (YYYY-MM-DD)."))
     };
     // The backtest window. A fund saved before it existed has none, and its members keep their own windows.
+    // Without an end it runs through today, whichever day that is.
     let window = match (text_of(fund, "startDate"), text_of(fund, "endDate")) {
         (None, None) => None,
-        (Some(start), Some(end)) => {
-            let (first, last) = (day(start, "backtest start")?, day(end, "backtest end")?);
-            if last <= first {
+        (Some(start), end) => {
+            let first = day(start, "backtest start")?;
+            let last = match end {
+                Some(end) => Some(day(end, "backtest end")?),
+                None => None,
+            };
+            let today_day = day(&today, "date")?;
+            if last.unwrap_or(today_day) <= first {
                 return Err("The backtest end must be after its start.".into());
             }
-            if last > day(&today, "date")? {
+            if last.is_some_and(|l| l > today_day) {
                 return Err("The backtest end cannot be after today.".into());
             }
-            Some((start.to_string(), end.to_string()))
+            Some((start.to_string(), end.map(String::from)))
         }
-        _ => return Err("A backtest window needs a start and an end.".into()),
+        (None, Some(_)) => return Err("A backtest window needs a start.".into()),
     };
     let live_start = text_of(fund, "liveStartDate").map(String::from).unwrap_or(today);
     day(&live_start, "live start")?;
@@ -121,7 +127,9 @@ pub(crate) fn validate(fund: &Value, known: impl Fn(&str) -> bool, new_id: Strin
     });
     if let Some((start, end)) = window {
         saved["startDate"] = json!(start);
-        saved["endDate"] = json!(end);
+        if let Some(end) = end {
+            saved["endDate"] = json!(end);
+        }
     }
     Ok(saved)
 }
@@ -254,8 +262,8 @@ mod tests {
         let data: crate::PersistedStore = serde_json::from_value(json!({ "systems": [] })).unwrap();
         let params = run_params(&saved, &data, false);
         assert_eq!((params["startDate"].as_str(), params["endDate"].as_str()), (Some("2023-01-01"), Some("2026-11-06")));
-        // An end before the start, an end after today, a start without an end.
-        for (start, end) in [("2024-05-01", "2024-04-30"), ("2024-05-01", "2026-11-07"), ("2024-05-01", "")] {
+        // An end before the start, an end after today.
+        for (start, end) in [("2024-05-01", "2024-04-30"), ("2024-05-01", "2026-11-07")] {
             let mut bad = fund();
             bad["startDate"] = json!(start);
             bad["endDate"] = json!(end);
@@ -263,6 +271,15 @@ mod tests {
         }
         // A fund from before the window keeps none.
         assert!(check(&fund()).unwrap().get("startDate").is_none());
+        // A start without an end runs through today, and stays without an end.
+        let mut open = fund();
+        open["startDate"] = json!("2024-05-01");
+        let saved = check(&open).unwrap();
+        assert!(saved.get("endDate").is_none());
+        assert!(run_params(&saved, &data, false)["endDate"].is_null());
+        let mut no_start = fund();
+        no_start["endDate"] = json!("2025-01-01");
+        assert!(check(&no_start).is_err());
     }
 
     #[test]
@@ -296,7 +313,6 @@ mod tests {
             ("monthlyDeposit", json!(-1)),
             ("monthlyDeposit", json!("ten")),
             ("startDate", json!("2025-02-30")),
-            ("startDate", json!("2025-01-01")),
         ] {
             let mut bad = fund();
             bad[key] = value.clone();

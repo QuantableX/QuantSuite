@@ -207,8 +207,10 @@ onMounted(() => {
           </template>
         </div>
         <p class="qs-fexec__hint">
-          Capital: the fund's amount, {{ money(fund.amount) }}, split by its method on the first run. Live: cash that
-          arrives on the account later counts as a deposit and is split the same way.
+          Capital: the fund's amount, {{ money(fund.amount) }}, split by its method on the first run; it must be free on
+          the account. Live: cash that arrives later counts as a deposit and is split the same way, so keep only the
+          funds' money on this account (a system trading on its own there switches deposit detection off). If the
+          account ever holds less than the funds' books, nothing trades until that is cleared up.
         </p>
         <div class="qs-fexec__actions">
           <button class="btn btn-primary" :disabled="busy || !dirty" @click="save">{{ busy ? 'Saving…' : 'Save' }}</button>

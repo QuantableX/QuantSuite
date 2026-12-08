@@ -7,9 +7,9 @@ use std::collections::BTreeMap;
 use serde_json::json;
 
 use super::engine::Engine;
-use super::fund::{plan_fund, pool_owner, run_batch, slice_owner, Batch, FundInput, PlannedSlice, SliceDay, CASH};
+use super::fund::{plan_fund, pool_owner, pool_run_id, run_batch, slice_owner, Batch, FundInput, PlannedSlice, SliceDay, CASH};
 use super::portfolio_tests::{db, refs, MockSpot};
-use super::store::{Holdings, RunStatus, RunStore, SqliteStore, Target};
+use super::store::{self, Holdings, RunStatus, RunStore, SqliteStore, Target};
 use super::venue::ExecutionVenue;
 use crate::runtime::Mode;
 
@@ -54,7 +54,8 @@ fn batch(store: &SqliteStore, account: &str, close: &str, funds: &[FundInput]) -
         slices.extend(plan);
     }
     Batch {
-        run_id: format!("manual-pool:{account}:0015-{close}"),
+        run_id: pool_run_id(account, "00:15", Mode::Live, close),
+        pool: pool_owner(account, "00:15", Mode::Live),
         exchange_id: account.into(),
         mode: Mode::Live,
         quote: "USDT".into(),
@@ -89,7 +90,7 @@ fn two_funds_moving_opposite_ways_send_no_order() {
     assert!(venue.sent().is_empty(), "sent {:?}", venue.sent());
     assert_eq!(book(&store, acct, "f", "a"), h(&[("USDT", 200.0)]));
     assert_eq!(book(&store, acct, "g", "b"), h(&[("SOL", 1.0)]));
-    assert!(store.holdings(&pool_owner(acct), acct).unwrap().is_empty(), "the pool is empty between runs");
+    assert!(store.holdings(&pool_owner(acct, "00:15", Mode::Live), acct).unwrap().is_empty(), "the pool is empty between runs");
 }
 
 #[test]
@@ -150,4 +151,143 @@ fn a_fund_keeps_what_its_split_leaves_as_its_own_cash() {
     assert_eq!(out.record.status, RunStatus::Done);
     assert_eq!(book(&store, acct, "f", CASH), h(&[("USDT", 300.0)]));
     assert!((value(&book(&store, acct, "f", "a")) - 700.0).abs() < 2.0);
+}
+
+#[test]
+fn a_system_that_left_the_fund_sells_to_the_others_and_its_book_empties() {
+    let conn = db();
+    let store = SqliteStore { conn: &conn };
+    let venue = MockSpot::new();
+    let acct = "acct-left";
+    venue.fund("SOL", 1.0);
+    venue.fund("ETH", 0.05);
+    store.set_holdings(&slice_owner("f", "a"), acct, &h(&[("SOL", 1.0)])).unwrap();
+    store.set_holdings(&slice_owner("f", "gone"), acct, &h(&[("ETH", 0.05)])).unwrap();
+    let f = fund("f", &[("a", Target::Hold("SOL".into()))], Some(&[("a", 1.0)]), true);
+    // The fund's books as attempt_fund reads them: its members', its cash and the one that left.
+    let books: BTreeMap<String, Holdings> = [("a", h(&[("SOL", 1.0)])), ("gone", h(&[("ETH", 0.05)])), (CASH, Holdings::new())]
+        .into_iter()
+        .map(|(m, b)| (m.to_string(), b))
+        .collect();
+    let (slices, _) = plan_fund(&books, &f, &refs(), "USDT").unwrap();
+    let mut b = batch(&store, acct, "2026-12-08", &[]);
+    b.slices = slices;
+    let out = run_batch(&Engine::default(), &store, &venue, &b).unwrap();
+    assert_eq!(out.record.status, RunStatus::Done, "{:?}", out.record.errors);
+    assert_eq!(venue.sent(), ["sell ETHUSDT", "buy SOLUSDT"]);
+    let gone = book(&store, acct, "f", "gone");
+    assert!(value(&gone).abs() < 1.0, "the leaver keeps at most rounding: {gone:?}");
+    assert!((value(&book(&store, acct, "f", "a")) - 400.0).abs() < 2.0);
+}
+
+#[test]
+fn paper_and_live_never_share_a_pool_and_neither_do_two_run_times() {
+    let ids = [
+        pool_run_id("acct", "00:15", Mode::Live, "2026-12-08"),
+        pool_run_id("acct", "00:15", Mode::Paper, "2026-12-08"),
+        pool_run_id("acct", "01:00", Mode::Live, "2026-12-08"),
+    ];
+    assert!(ids[0] != ids[1] && ids[0] != ids[2] && ids[1] != ids[2], "{ids:?}");
+    assert_ne!(pool_owner("acct", "00:15", Mode::Live), pool_owner("acct", "00:15", Mode::Paper));
+}
+
+#[test]
+fn books_above_what_the_account_holds_stop_the_batch_before_any_order() {
+    let conn = db();
+    let store = SqliteStore { conn: &conn };
+    let venue = MockSpot::new();
+    let acct = "acct-short";
+    // The books say 2 SOL; the account holds 1 (a withdrawal, another bot, an open order).
+    venue.fund("SOL", 1.0);
+    store.set_holdings(&slice_owner("f", "a"), acct, &h(&[("SOL", 2.0)])).unwrap();
+    let f = fund("f", &[("a", Target::Flat)], None, false);
+    let err = run_batch(&Engine::default(), &store, &venue, &batch(&store, acct, "2026-12-08", &[f])).unwrap_err();
+    assert!(err.contains("the funds' books"), "{err}");
+    assert!(venue.sent().is_empty());
+    assert_eq!(book(&store, acct, "f", "a"), h(&[("SOL", 2.0)]), "the books are not touched");
+}
+
+#[test]
+fn a_retry_after_the_venue_failed_reads_the_books_again_and_trades() {
+    let conn = db();
+    let store = SqliteStore { conn: &conn };
+    let venue = MockSpot::new();
+    let acct = "acct-retry";
+    venue.fund("USDT", 200.0);
+    store.set_holdings(&slice_owner("f", "a"), acct, &h(&[("USDT", 200.0)])).unwrap();
+    let f = fund("f", &[("a", Target::Hold("SOL".into()))], None, false);
+    let b = batch(&store, acct, "2026-12-08", &[f]);
+    // The first attempt failed at `venue.ready()`: a record without books before, and the pool book cleared.
+    let first = Engine::default();
+    let mut failed = store::RunRecord {
+        id: b.run_id.clone(),
+        owner: b.pool.clone(),
+        exchange_id: acct.into(),
+        mode: "live".into(),
+        close_date: Some("2026-12-08".into()),
+        status: RunStatus::Failed,
+        target: Target::Flat,
+        quote: "USDT".into(),
+        signal: json!({ "slices": b.slices }),
+        reference_prices: refs(),
+        route: None,
+        guards: Vec::new(),
+        holdings_before: None,
+        holdings_after: None,
+        dust: Vec::new(),
+        planned: None,
+        notes: Vec::new(),
+        errors: vec!["venue not ready".into()],
+        cost: 0.0,
+        fees: 0.0,
+        started_at: String::new(),
+        finished_at: None,
+        timings: BTreeMap::new(),
+    };
+    failed.signal["funds"] = json!([]);
+    store.save_run(&failed).unwrap();
+    let out = run_batch(&first, &store, &venue, &b).unwrap();
+    assert_eq!(out.record.status, RunStatus::Done, "{:?}", out.record.errors);
+    assert_eq!(venue.sent(), ["buy SOLUSDT"]);
+    assert!((value(&book(&store, acct, "f", "a")) - 200.0).abs() < 1.0);
+    assert!(book(&store, acct, "f", "a").contains_key("SOL"));
+}
+
+#[test]
+fn a_coin_without_a_price_stays_with_its_slice_and_the_rest_trades() {
+    let conn = db();
+    let store = SqliteStore { conn: &conn };
+    let venue = MockSpot::new();
+    let acct = "acct-unpriced";
+    // XYZ is not listed: no reference price and no book to read one from.
+    venue.fund("XYZ", 5.0);
+    venue.fund("USDT", 200.0);
+    store.set_holdings(&slice_owner("f", "a"), acct, &h(&[("XYZ", 5.0), ("USDT", 200.0)])).unwrap();
+    let f = fund("f", &[("a", Target::Hold("SOL".into()))], None, false);
+    let out = run_batch(&Engine::default(), &store, &venue, &batch(&store, acct, "2026-12-08", &[f])).unwrap();
+    assert_eq!(out.record.status, RunStatus::Done, "{:?}", out.record.errors);
+    assert_eq!(venue.sent(), ["buy SOLUSDT"]);
+    let a = book(&store, acct, "f", "a");
+    assert_eq!(a.get("XYZ").copied(), Some(5.0), "{a:?}");
+    assert!(a.contains_key("SOL"));
+}
+
+#[test]
+fn stop_all_trading_moves_nothing_not_even_between_the_books() {
+    let conn = db();
+    let store = SqliteStore { conn: &conn };
+    let venue = MockSpot::new();
+    let acct = "acct-kill";
+    venue.fund("SOL", 1.0);
+    venue.fund("USDT", 200.0);
+    store.set_holdings(&slice_owner("f", "a"), acct, &h(&[("SOL", 1.0)])).unwrap();
+    store.set_holdings(&slice_owner("g", "b"), acct, &h(&[("USDT", 200.0)])).unwrap();
+    store::set_kill_switch(&conn.lock().unwrap(), true).unwrap();
+    let f = fund("f", &[("a", Target::Flat)], None, false);
+    let g = fund("g", &[("b", Target::Hold("SOL".into()))], None, false);
+    let out = run_batch(&Engine::default(), &store, &venue, &batch(&store, acct, "2026-12-08", &[f, g])).unwrap();
+    assert_eq!(out.record.status, RunStatus::GuardStopped);
+    assert!(venue.sent().is_empty());
+    assert_eq!(book(&store, acct, "f", "a"), h(&[("SOL", 1.0)]));
+    assert_eq!(book(&store, acct, "g", "b"), h(&[("USDT", 200.0)]));
 }
