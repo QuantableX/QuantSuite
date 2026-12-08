@@ -191,7 +191,31 @@ jobs:
           else
             args+=(--config apps/src-tauri/tauri.local-build.conf.json)
           fi
-          npx --no-install tauri bundle "${args[@]}"
+          # hdiutil inside bundle_dmg.sh fails now and then on the hosted runners
+          # ("Resource busy": XProtect still scans the new image, actions/runner-images#7522;
+          # v1.1.20 and v1.1.21 each needed a manual rerun). XProtect is stopped first, the
+          # bundler runs verbose so a failure shows the script's own error, and a failed
+          # attempt is retried here after cleaning up what it left: a mounted volume and the
+          # temporary read-write image, which the upload below would publish as a DMG.
+          dmg_dir=target/universal-apple-darwin/release/bundle/dmg
+          for attempt in 1 2 3; do
+            sudo pkill -9 XProtect >/dev/null 2>&1 || true
+            for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep XProtect >/dev/null || break; sleep 3; done
+            if npx --no-install tauri bundle --verbose "${args[@]}"; then
+              break
+            fi
+            if [[ $attempt == 3 ]]; then
+              echo '::error::Bundling the macOS app and DMG failed 3 times'
+              exit 1
+            fi
+            echo "::warning::Bundling the macOS app and DMG failed (attempt $attempt of 3), retrying"
+            for volume in /Volumes/QuantSuite*; do
+              if [[ -d "$volume" ]]; then hdiutil detach "$volume" -force || true; fi
+            done
+            rm -f "$dmg_dir"/*.dmg
+            sleep 15
+          done
+          rm -f "$dmg_dir"/rw.*.dmg
       - name: Verify the packaged macOS app
         run: |
           app=target/universal-apple-darwin/release/bundle/macos/QuantSuite.app
