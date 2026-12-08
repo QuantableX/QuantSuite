@@ -67,7 +67,8 @@ tauri-winrt-notification = "0.8"
 # The Browser tab (card 14): history and viewport capture through WebView2,
 # the versions tauri's own wry already uses.
 webview2-com = "0.38"
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage"] }
+# ToolHelp: the processes a drawer terminal's shell started (Run again ends them, the shell stays).
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Diagnostics_ToolHelp"] }
 
 [dev-dependencies]
 # The schedule tests' daylight-saving cases (round 3, card 03).

@@ -133,6 +133,20 @@ const editing = computed({
     save('pilot.queue-edits.v1', queueEdits.value)
   },
 })
+/**
+ * After a send: empties the draft of the thread it was sent from — by its id, since the user may have switched
+ * threads while it was on its way — and only what was sent: text, pastes or files added meanwhile stay.
+ */
+function clearSent(id: string, sent: { text: string; pasted: Pasted[]; attachments: ComposerAttachment[] }) {
+  if ((drafts.value[id] ?? '') === sent.text) {
+    delete drafts.value[id]
+    delete chipState.value[id]
+  }
+  if (pastes.value[id] === sent.pasted) delete pastes.value[id]
+  if (attachState.value[id] === sent.attachments) delete attachState.value[id]
+  persistSoon()
+}
+
 let saveTimer: ReturnType<typeof setTimeout> | null = null
 function persistSoon() {
   if (saveTimer) clearTimeout(saveTimer)
@@ -399,26 +413,23 @@ async function perform(action: KeyAction) {
   if (!hasContent.value || tooLong.value || uploading.value || attachmentFailed.value) return
   const command = !pasted.value.length && !attachments.value.length ? appCommand(text.value) : null
   if (command) {
+    const typed = text.value
     if (await runAppCommand(command.name, command.arg)) {
-      text.value = ''
+      clearSent(id, { text: typed, pasted: [], attachments: [] })
       menu.value = null
     }
     return
   }
   const message = compose()
   const more = extras()
+  // What this send takes out of the field: after the await the shown thread may be another one.
+  const sent = { text: text.value, pasted: pasted.value, attachments: attachments.value }
   const fan = threads.fanout[id]
   if (fan && fan.length > 1 && !running.value) {
     busy.value = true
     const done = await fanOut(fan, message, more)
     busy.value = false
-    if (done) {
-      text.value = ''
-      pasted.value = []
-      attachments.value = []
-      delete chipState.value[id]
-      persistSoon()
-    }
+    if (done) clearSent(id, sent)
     return
   }
   busy.value = true
@@ -436,11 +447,7 @@ async function perform(action: KeyAction) {
   } else ok = await threads.send(id, message, more)
   busy.value = false
   if (!ok) return
-  text.value = ''
-  pasted.value = []
-  attachments.value = []
-  delete chipState.value[id]
-  persistSoon()
+  clearSent(id, sent)
   menu.value = null
   recall.value = null
   if (action === 'sendNewThread' && thread.value) {

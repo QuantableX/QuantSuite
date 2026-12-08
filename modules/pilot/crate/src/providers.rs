@@ -121,19 +121,12 @@ pub fn update_plan(kind: Kind, found: &Path) -> Option<UpdatePlan> {
 }
 
 /// A windowless command for the executable — the release binary has no
-/// console for a child to inherit, and a `.cmd` shim needs `cmd /C`.
+/// console for a child to inherit. A `.cmd` shim is started directly, never
+/// as `cmd /C <shim> <args>`: Rust escapes a batch file's arguments for
+/// cmd.exe (or refuses one it cannot escape), so an `&` in an argument stays
+/// text instead of starting a second command.
 pub fn base_cmd(exe: &Path) -> Command {
-    let is_script = exe
-        .extension()
-        .map(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"))
-        .unwrap_or(false);
-    let mut cmd = if is_script {
-        let mut c = Command::new("cmd");
-        c.arg("/C").arg(exe);
-        c
-    } else {
-        Command::new(exe)
-    };
+    let mut cmd = Command::new(exe);
     // A `.cmd` shim finds `node` through PATH, and the suite's own can
     // predate its installation (see `qs_core::system_path`).
     cmd.env("PATH", qs_core::system_path::current());
@@ -306,9 +299,10 @@ fn launchable(path: PathBuf) -> Launchable {
             return Launchable { program: node.to_string_lossy().into_owned(), prefix, found };
         }
     }
-    // Last resort: let cmd.exe run the shim. Arguments with quotes may not
-    // survive it, which is why the shim is parsed first.
-    Launchable { program: "cmd.exe".into(), prefix: vec!["/d".into(), "/c".into(), found.clone()], found }
+    // Last resort: the shim itself (`cmd.exe /d /c <shim>` would hand every argument to cmd's parser unescaped;
+    // Rust's process spawn escapes a batch file's arguments). Arguments with quotes may not survive cmd, which is
+    // why the shim is parsed first.
+    Launchable { program: found.clone(), prefix: Vec::new(), found }
 }
 
 /// One bounded command run, stdout and stderr as one text.

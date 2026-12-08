@@ -496,13 +496,15 @@ impl Database {
     }
 
     /// Starts a waiting task when a slot is free. One statement, so two
-    /// workers settling at once never start the same task twice.
+    /// workers settling at once never start the same task twice. The start
+    /// time is set with the claim: a worker that never comes up is timed out
+    /// by the watchdog instead of holding its slot forever.
     pub fn crew_task_claim(&self, id: &str, crew_id: &str, max_running: i64) -> rusqlite::Result<bool> {
         let conn = self.lock();
         let n = conn.execute(
-            "UPDATE crew_tasks SET status = 'running' WHERE id = ?1 AND status = 'waiting'
+            "UPDATE crew_tasks SET status = 'running', started_at = ?4, finished_at = NULL WHERE id = ?1 AND status = 'waiting'
              AND (SELECT COUNT(*) FROM crew_tasks WHERE crew_id = ?2 AND status = 'running') < ?3",
-            params![id, crew_id, max_running],
+            params![id, crew_id, max_running, now()],
         )?;
         Ok(n == 1)
     }

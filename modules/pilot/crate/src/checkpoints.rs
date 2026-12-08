@@ -121,7 +121,9 @@ pub struct FileChange {
 /// Files that differ between two commits (all of them when `paths` is empty).
 pub fn changes(root: &Path, from: &str, to: &str, paths: &[String]) -> Result<Vec<FileChange>, String> {
     let mut stat_args = vec!["diff", "--numstat", "-z", "--no-renames", from, to, "--"];
-    let mut status_args = vec!["diff", "--name-status", "--no-renames", from, to, "--"];
+    // NUL-separated: without -z git quotes a name with non-ASCII characters ("Gr\303\266\303\237e.txt"),
+    // which then matches no file — a revert of the turn skipped it.
+    let mut status_args = vec!["diff", "--name-status", "-z", "--no-renames", from, to, "--"];
     for p in paths {
         stat_args.push(p);
         status_args.push(p);
@@ -134,14 +136,14 @@ pub fn changes(root: &Path, from: &str, to: &str, paths: &[String]) -> Result<Ve
         let (a, d, p) = (parts.next().unwrap_or("0"), parts.next().unwrap_or("0"), parts.next().unwrap_or(""));
         counts.insert(p.to_string(), (a.parse::<i64>().ok(), d.parse::<i64>().ok()));
     }
-    Ok(status
-        .lines()
-        .filter_map(|l| {
-            let (s, p) = l.split_once('\t')?;
-            let (a, d) = counts.get(p).copied().unwrap_or((None, None));
-            Some(FileChange { path: p.to_string(), status: s.chars().next().unwrap_or('M').to_string(), added: a.unwrap_or(0), removed: d.unwrap_or(0), binary: a.is_none(), ..Default::default() })
-        })
-        .collect())
+    // `status\0path\0` per file (--no-renames: never a second path).
+    let mut fields = status.split('\0').filter(|f| !f.is_empty());
+    let mut out = Vec::new();
+    while let (Some(s), Some(p)) = (fields.next(), fields.next()) {
+        let (a, d) = counts.get(p).copied().unwrap_or((None, None));
+        out.push(FileChange { path: p.to_string(), status: s.chars().next().unwrap_or('M').to_string(), added: a.unwrap_or(0), removed: d.unwrap_or(0), binary: a.is_none(), ..Default::default() });
+    }
+    Ok(out)
 }
 
 /// One file's unified diff between two commits, cut at [`PATCH_FILE`].
@@ -238,7 +240,7 @@ pub fn discard(root: &Path, path: &str) -> Result<(), String> {
 
 /// Files staged in the user's index (for the Uncommitted list's marks).
 pub fn staged(root: &Path) -> Vec<String> {
-    git(root, &["diff", "--cached", "--name-only"]).map(|s| s.lines().map(str::to_string).collect()).unwrap_or_default()
+    git(root, &["diff", "--cached", "--name-only", "-z"]).map(|s| s.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect()).unwrap_or_default()
 }
 
 /// The working tree's content of a file (Uncommitted's right side).
@@ -276,6 +278,22 @@ mod tests {
         git(&dir, &["add", "."]).unwrap();
         git(&dir, &["commit", "-q", "-m", "first"]).unwrap();
         dir
+    }
+
+    #[test]
+    fn non_ascii_names_come_back_as_they_are() {
+        let dir = repo();
+        let before = snapshot(&dir).unwrap();
+        std::fs::write(dir.join("Größe ä.txt"), "neu\n").unwrap();
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        let after = snapshot(&dir).unwrap();
+        let mut paths: Vec<(String, String, i64)> =
+            changes(&dir, &before, &after, &[]).unwrap().into_iter().map(|c| (c.path, c.status, c.added)).collect();
+        paths.sort();
+        assert_eq!(paths, vec![("Größe ä.txt".to_string(), "A".to_string(), 1), ("a.txt".to_string(), "M".to_string(), 1)]);
+        git(&dir, &["add", "Größe ä.txt"]).unwrap();
+        assert_eq!(staged(&dir), vec!["Größe ä.txt".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

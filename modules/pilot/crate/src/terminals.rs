@@ -78,8 +78,14 @@ impl Drawer {
             // Run again: the action's live terminal, interrupted and run anew.
             let live = self.list(&console, thread_id).into_iter().find(|t| t.action.as_deref() == Some(a.id.as_str()));
             if let Some(t) = live {
-                let _ = console.ptys.write(&t.pty_id, b"\x03");
-                type_later(app, &t.pty_id, &a.command, Duration::from_millis(300));
+                // The running command's processes end, the shell stays. Ctrl+C was not enough: in a batch file
+                // (npm.cmd) cmd answers it with "Terminate batch job (Y/N)?", and that prompt ate the retyped command.
+                let ended = end_running_command(&console, &t.pty_id);
+                if !ended {
+                    // Nothing runs: Ctrl+C only clears a half-typed line.
+                    let _ = console.ptys.write(&t.pty_id, b"\x03");
+                }
+                type_later(app, &t.pty_id, &a.command, Duration::from_millis(if ended { 500 } else { 300 }));
                 return Ok(t);
             }
         }
@@ -184,10 +190,79 @@ fn type_later(app: &AppHandle, pty_id: &str, command: &str, delay: Duration) {
     });
 }
 
+/// Ends the processes the terminal's shell started (a dev server, a build) and keeps the shell; `true` when
+/// something was running.
+fn end_running_command(console: &ConsoleState, pty_id: &str) -> bool {
+    let Some(shell) = console.ptys.pid(pty_id) else { return false };
+    let children = children_of(shell);
+    for pid in &children {
+        crate::runtime::kill_tree(*pid);
+    }
+    !children.is_empty()
+}
+
+/// The direct children of a process.
+#[cfg(windows)]
+fn children_of(parent: u32) -> Vec<u32> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    let mut out = Vec::new();
+    // SAFETY: the snapshot handle is closed below; `entry` carries its own size as the API requires.
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return out };
+        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(snapshot, &mut entry).is_ok();
+        while more {
+            if entry.th32ParentProcessID == parent && entry.th32ProcessID != parent {
+                out.push(entry.th32ProcessID);
+            }
+            more = Process32NextW(snapshot, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snapshot);
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn children_of(parent: u32) -> Vec<u32> {
+    std::process::Command::new("pgrep")
+        .args(["-P", &parent.to_string()])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().filter_map(|l| l.trim().parse().ok()).collect())
+        .unwrap_or_default()
+}
+
+/// Every drawer terminal of a thread: a deleted thread's shells, dev servers and builds end with it.
+pub fn close_thread(app: &AppHandle, drawer: &Drawer, thread_id: &str) {
+    let ids: Vec<String> = lock(&drawer.terms).iter().filter(|t| t.thread_id == thread_id).map(|t| t.pty_id.clone()).collect();
+    for id in ids {
+        close(app, drawer, &id);
+    }
+}
+
 pub fn close(app: &AppHandle, drawer: &Drawer, pty_id: &str) {
     if let Some(console) = app.try_state::<ConsoleState>() {
+        // The shell's whole tree: a dev server started in it would outlive the shell otherwise.
+        if let Some(pid) = console.ptys.pid(pty_id) {
+            crate::runtime::kill_tree(pid);
+        }
         let _ = console.ptys.close(pty_id);
         console.remove_meta(pty_id);
     }
     drawer.forget(pty_id);
+}
+
+#[cfg(all(test, windows))]
+mod process_tests {
+    use super::children_of;
+
+    #[test]
+    fn a_shells_running_command_is_found_by_its_parent() {
+        let mut child = std::process::Command::new("ping").args(["-n", "30", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let me = std::process::id();
+        assert!(children_of(me).contains(&child.id()));
+        crate::runtime::kill_tree(child.id());
+        let _ = child.wait();
+        assert!(!children_of(me).contains(&child.id()));
+    }
 }

@@ -715,24 +715,8 @@ async fn pick_file(default_path: Option<String>) -> Result<Option<String>, Strin
 /// Launch a local application or file using the OS shell
 #[tauri::command]
 async fn launch_app(path: String) -> Result<(), String> {
-    use std::process::Command;
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        Command::new("cmd")
-            .args(["/C", "start", "", &path])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| format!("Failed to launch app: {}", e))?;
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Command::new("xdg-open")
-            .arg(&path)
-            .spawn()
-            .map_err(|e| format!("Failed to launch app: {}", e))?;
-    }
+    // Through the shell, as a double-click: `cmd /C start "" <path>` ran whatever followed an `&` in the path.
+    qs_core::open::open_path(std::path::Path::new(path.trim())).map_err(|e| format!("Failed to launch app: {e}"))?;
     Ok(())
 }
 

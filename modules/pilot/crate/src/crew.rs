@@ -446,7 +446,15 @@ fn worker_title(crew: &Crew, task: &CrewTask) -> String {
 /// Start a claimed task's worker: a new thread with the orchestrator's
 /// permission mode, its own worktree unless the task says otherwise.
 fn start_worker(app: &AppHandle, state: &PilotState, crew: &Crew, task: &CrewTask) -> Result<String, String> {
-    let orch = orchestrator(state, crew)?;
+    // Claimed already: a start that fails before the worker's first turn fails the task (its slot frees), never
+    // leaves it running with nobody on it.
+    let orch = match orchestrator(state, crew) {
+        Ok(orch) => orch,
+        Err(e) => {
+            fail(app, state, crew, &task.id, &format!("could not start: {e}"));
+            return Err(e);
+        }
+    };
     let provider = if task.provider.trim().is_empty() { orch.provider.clone() } else { task.provider.clone() };
     let repo = git::repo_info(Path::new(&orch.cwd));
     let own_worktree = task.worktree && task.card_id.is_none() && repo.is_some();
@@ -467,7 +475,14 @@ fn start_worker(app: &AppHandle, state: &PilotState, crew: &Crew, task: &CrewTas
             worktree_path: shared,
             ..Default::default()
         },
-    )?;
+    );
+    let meta = match meta {
+        Ok(meta) => meta,
+        Err(e) => {
+            fail(app, state, crew, &task.id, &format!("could not start: {e}"));
+            return Err(e);
+        }
+    };
     let _ = app.emit("pilot-thread-created", &meta);
     let attempt = task.attempts + 1;
     let _ = state.db.crew_task_update(
@@ -1304,6 +1319,8 @@ mod tests {
                 db.crew_task_add(t).unwrap();
             }
             assert!(db.crew_task_claim(&tasks[0].id, &crew.id, 1).unwrap());
+            // Claimed with its start time: the watchdog can time it out even if no worker ever comes up.
+            assert!(db.crew_task(&tasks[0].id).unwrap().unwrap().started_at.is_some_and(|t| t > 0));
             assert!(!db.crew_task_claim(&tasks[0].id, &crew.id, 1).unwrap(), "claimed once");
             assert!(!db.crew_task_claim(&tasks[1].id, &crew.id, 1).unwrap(), "no free slot");
             db.crew_task_update(&tasks[0].id, &TaskPatch { worker_id: Some(Some("w1".into())), progress: Some(40), attempts: Some(1), ..Default::default() }).unwrap();

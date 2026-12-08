@@ -77,9 +77,19 @@ pub fn repo_info(cwd: &Path) -> Option<RepoInfo> {
 }
 
 pub fn dirty_files(cwd: &Path) -> Vec<String> {
-    git(cwd, &["status", "--porcelain", "--untracked-files=normal"])
-        .map(|s| s.lines().map(|l| l.get(3..).unwrap_or(l).to_string()).filter(|l| !l.is_empty()).collect())
-        .unwrap_or_default()
+    // NUL-separated, so a non-ASCII name is listed as it is (not quoted); a rename's second record is its old name.
+    let Ok(text) = git(cwd, &["status", "--porcelain", "-z", "--untracked-files=normal"]) else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut records = text.split('\0').filter(|r| !r.is_empty());
+    while let Some(r) = records.next() {
+        if let Some(path) = r.get(3..).filter(|p| !p.is_empty()) {
+            out.push(path.to_string());
+        }
+        if matches!(r.as_bytes().first(), Some(b'R' | b'C')) {
+            records.next();
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize)]

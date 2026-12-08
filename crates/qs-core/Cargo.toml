@@ -56,6 +56,8 @@ fs4 = { version = "0.13", features = ["sync"] }
 # `system_path` reads the current PATH from the registry.
 [target.'cfg(windows)'.dependencies]
 windows-registry = "0.6"
+# `open` hands a path to ShellExecuteExW (never to `cmd /C start`).
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 # `shutdown` ends the WebKit renderers before exit (`terminate_web_process`,
 # WebKitGTK 2.34+). Same crate wry uses; it enables v2_40 itself.

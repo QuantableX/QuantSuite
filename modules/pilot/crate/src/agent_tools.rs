@@ -193,12 +193,26 @@ pub fn embed_images(html: &str, root: &Path) -> (String, usize) {
     (out.into_owned(), embedded)
 }
 
+/// A page's image path that names a file on this machine: not a network share (`\\server\share`, reading it
+/// sends the user's Windows login to that server), not a device or `\\?\` path, not another host's `file://`.
+fn on_this_machine(path: &str) -> bool {
+    use std::path::{Component, Prefix};
+    let unified = path.replace('/', "\\");
+    if unified.starts_with("\\\\") || path.to_ascii_lowercase().starts_with("file:") {
+        return false;
+    }
+    !Path::new(&unified).components().any(|c| matches!(c, Component::Prefix(p) if !matches!(p.kind(), Prefix::Disk(_))))
+}
+
 fn image_data_uri(raw: &str, root: &Path) -> Option<String> {
     let lower = raw.to_ascii_lowercase();
     if raw.is_empty() || ["http:", "https:", "data:", "blob:", "about:", "//", "#"].iter().any(|p| lower.starts_with(p)) {
         return None;
     }
     let local = raw.strip_prefix("file:///").unwrap_or(raw);
+    if !on_this_machine(local) {
+        return None;
+    }
     let p = Path::new(local);
     let full = if p.is_absolute() { p.to_path_buf() } else { root.join(p) };
     let mime = match full.extension()?.to_str()?.to_ascii_lowercase().as_str() {
@@ -789,6 +803,11 @@ mod tests {
         assert!(out.contains("src='https://x.org/b.png'") && out.contains(r#"src="notes.txt""#) && out.contains(r#"src="missing.png""#));
         let abs = dir.join("img/a.png").to_string_lossy().into_owned();
         assert_eq!(embed_images(&format!(r#"<img src="{abs}">"#), Path::new("C:/nowhere")).1, 1);
+        // Never a network share or another host: reading one sends the Windows login to that server.
+        for share in [r"\\server\share\a.png", "//server/share/a.png", r"\\?\UNC\server\share\a.png", "file://server/share/a.png", r"\\.\pipe\a.png"] {
+            let page = format!(r#"<img src="{share}">"#);
+            assert_eq!(embed_images(&page, &dir), (page.clone(), 0), "{share}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
