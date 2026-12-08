@@ -8,6 +8,7 @@ import type {
   SeriesScope,
 } from '#plan/types'
 import { seriesWhenPatch, spannedDayKeys } from '#plan/utils/datetime'
+import { sameRecurrenceRule } from '#plan/utils/rrule'
 
 /**
  * The occurrences currently on screen.
@@ -161,7 +162,7 @@ export const useEventsStore = defineStore('plan/events', () => {
       endsOn: patch.endsOn ?? occ.endsOn,
       isAllDay: patch.isAllDay ?? occ.isAllDay,
       tz: original.tz,
-      rrule: rule === original.rrule ? (tailRule ?? rule) : rule,
+      rrule: sameRecurrenceRule(rule, original.rrule) ? (tailRule ?? rule) : rule,
       color: patch.color ?? original.color,
     })
   }

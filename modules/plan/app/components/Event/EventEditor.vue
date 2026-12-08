@@ -11,6 +11,7 @@ import { useEventsStore } from '#plan/stores/events'
 import { useAppStore } from '#plan/stores/app'
 import type { CalendarColor, EventPatch, Occurrence, SeriesScope } from '#plan/types'
 import { addDays, atMinutes, formatTime, fromKey, localZone, startOfDay, toKey } from '#plan/utils/datetime'
+import { sameRecurrenceRule } from '#plan/utils/rrule'
 
 const props = defineProps<{
   /** Editing an existing instance, or null when creating. */
@@ -182,23 +183,6 @@ type Payload = ReturnType<typeof formPayload>
 const WHEN_FIELDS = new Set(['isAllDay', 'startsAt', 'endsAt', 'startsOn', 'endsOn'])
 
 /**
- * A rule as comparable text. The recurrence field rewrites a stored rule
- * (UNTIL as a bare date, INTERVAL=1 dropped) without changing what it means,
- * and that alone must not count as an edit — a new rule drops the exceptions.
- */
-function ruleKey(raw: string | null): string {
-  if (!raw) return ''
-  return raw
-    .replace(/^RRULE:/i, '')
-    .split(';')
-    .map((part) => part.trim().toUpperCase())
-    .filter((part) => part && part !== 'INTERVAL=1')
-    .map((part) => (part.startsWith('UNTIL=') ? part.slice(0, 14) : part))
-    .sort()
-    .join(';')
-}
-
-/**
  * Only what the user changed. "All events" must not restate the clicked
  * instance's start as the series start — that dropped every earlier instance
  * and every exception. The when-fields travel together.
@@ -208,7 +192,7 @@ function changedFields(payload: Payload): EventPatch {
   if (!before) return payload
   const keys = Object.keys(payload) as (keyof Payload)[]
   const differs = (key: keyof Payload) =>
-    key === 'rrule' ? ruleKey(payload.rrule) !== ruleKey(before.rrule) : payload[key] !== before[key]
+    key === 'rrule' ? !sameRecurrenceRule(payload.rrule, before.rrule) : payload[key] !== before[key]
   const whenChanged = keys.some((key) => WHEN_FIELDS.has(key) && differs(key))
   return Object.fromEntries(
     keys.filter((key) => (WHEN_FIELDS.has(key) ? whenChanged : differs(key))).map((key) => [key, payload[key]]),

@@ -64,3 +64,13 @@ test('"All events" on an all-day series moves its first day and keeps the new le
   assert.equal(longer.startsOn, undefined)
   assert.equal(longer.endsOn, '2026-01-05')
 })
+
+test('a rule rewritten by the recurrence field is still the same rule', async () => {
+  const { sameRecurrenceRule } = await import('../modules/plan/app/utils/rrule.ts')
+  assert.ok(sameRecurrenceRule('FREQ=WEEKLY;UNTIL=20260501T000000Z', 'FREQ=WEEKLY;UNTIL=20260501'))
+  assert.ok(sameRecurrenceRule('FREQ=DAILY;COUNT=10;INTERVAL=2', 'FREQ=DAILY;INTERVAL=2;COUNT=10'))
+  assert.ok(sameRecurrenceRule('RRULE:FREQ=DAILY;INTERVAL=1', 'FREQ=DAILY'))
+  assert.ok(sameRecurrenceRule(null, undefined))
+  assert.ok(!sameRecurrenceRule('FREQ=DAILY;COUNT=10', 'FREQ=DAILY;COUNT=5'))
+  assert.ok(!sameRecurrenceRule('FREQ=DAILY', null))
+})

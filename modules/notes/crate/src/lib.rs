@@ -1327,6 +1327,8 @@ mod tests {
         let body = "İİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİİ needle".to_string();
         let snippet = snippet_around(&body, "needle");
         assert!(snippet.ends_with("needle"), "{snippet}");
+        // ẞ shrinks: the lowercased offset lands inside the second ẞ.
+        assert_eq!(snippet_around("ẞẞ needle", "needle"), "ẞẞ needle");
     }
 
     fn insert_note(conn: &Connection, id: &str, parent: Option<&str>) {
