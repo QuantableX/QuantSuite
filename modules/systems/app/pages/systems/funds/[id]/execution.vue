@@ -35,10 +35,12 @@ interface View { settings: Settings; armed: boolean; armed_at: string | null; ac
 interface Exchange { id: string; name: string; provider: string; sandbox: boolean }
 interface Check { name: string; ok: boolean; detail: string }
 interface Order { client_order_id: string; side: string; qty: number; state: string; error: string | null; instrument: { symbol: string }; report: { avg_price: number; quote_amount: number; fee_quote: number } | null }
-interface Slice { member: string; runId: string; status: string }
+/** One system's slice of the fund on a day: its value before and after, and what it holds now. */
+interface Slice { member: string; before: number; after: number; holds: Record<string, number> }
 interface Run {
   id: string; status: string; mode: string; close_date: string | null; fees: number; cost: number
-  errors: string[]; notes: string[]; signal: { slices?: Slice[]; splitDay?: boolean; deposit?: number }
+  errors: string[]; notes: string[]
+  signal: { slices?: Slice[]; splitDay?: boolean; deposit?: number; poolRunId?: string; batch?: { funds?: { id: string; name: string }[] } }
 }
 interface RunView { run: Run; orders: Order[] }
 
@@ -137,6 +139,16 @@ async function disarm() {
   }
 }
 
+/** What a slice holds, largest first: "SOL 1.25 · USD 12.40". */
+function holds(h: Record<string, number>) {
+  const parts = Object.entries(h).filter(([, q]) => Math.abs(q) > 1e-9).map(([a, q]) => `${/^(USDT|USDC)$/i.test(a) ? 'USD' : a} ${q.toLocaleString('en-US', { maximumFractionDigits: q < 10 ? 6 : 2 })}`)
+  return parts.length ? parts.join(' · ') : '—'
+}
+/** The other funds a day was netted with: they share its orders. */
+function nettedWith(r: Run) {
+  return (r.signal.batch?.funds ?? []).filter(f => f.id !== fundId.value).map(f => f.name)
+}
+
 function numberOrNull(text: string) {
   const n = Number(text)
   return text.trim() === '' || !Number.isFinite(n) ? null : n
@@ -164,6 +176,8 @@ onMounted(() => {
         <p class="qs-fexec__hint">
           The fund trades its systems on one account (best a sub-account of its own). Each system keeps its own slice
           and trades what it trades in the backtest. A system that trades on its own cannot be in a trading fund.
+          Funds on the same account with the same run time and mode trade together: what cancels out between their
+          systems (one SOL to cash, another cash to SOL) changes hands in the books and never reaches the exchange.
         </p>
         <div class="qs-fexec__fields">
           <label><span class="label">Mode</span>
@@ -233,11 +247,17 @@ onMounted(() => {
             </button>
             <div v-if="openRun === r.run.id" class="qs-fexec__detail">
               <table class="qs-fexec__table">
-                <thead><tr><th>System</th><th>Status</th></tr></thead>
+                <thead><tr><th>System</th><th class="num">Before</th><th class="num">After</th><th>Holds</th></tr></thead>
                 <tbody>
-                  <tr v-for="s in r.run.signal.slices ?? []" :key="s.runId"><td>{{ systemName(s.member) }}</td><td>{{ s.status.replace('_', ' ') }}</td></tr>
+                  <tr v-for="s in r.run.signal.slices ?? []" :key="s.member">
+                    <td>{{ systemName(s.member) }}</td>
+                    <td class="num mono">{{ money(s.before) }}</td>
+                    <td class="num mono">{{ money(s.after) }}</td>
+                    <td class="mono">{{ holds(s.holds) }}</td>
+                  </tr>
                 </tbody>
               </table>
+              <p v-if="nettedWith(r.run).length" class="qs-fexec__hint">Netted with {{ nettedWith(r.run).join(', ') }}: the orders below are the batch's, shared by its funds.</p>
               <table v-if="r.orders.length" class="qs-fexec__table">
                 <thead><tr><th>Order</th><th class="num">Qty</th><th class="num">Price</th><th class="num">Value</th><th>State</th></tr></thead>
                 <tbody>
