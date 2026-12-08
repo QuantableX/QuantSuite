@@ -384,11 +384,11 @@
           },
           "dayStartHour": {
             "type": "integer",
-            "description": "Working day start hour (0-23); defaults to the app setting."
+            "description": "Working day start hour (0-23); defaults to 9."
           },
           "dayEndHour": {
             "type": "integer",
-            "description": "Working day end hour (0-23); defaults to the app setting."
+            "description": "Working day end hour (1-24, 24 = midnight at the end of the day); defaults to 18."
           }
         },
         "required": [

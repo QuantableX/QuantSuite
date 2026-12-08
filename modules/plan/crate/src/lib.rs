@@ -89,21 +89,44 @@ pub struct EventInput {
     pub color: Option<String>,
 }
 
+/// A change to an event. A key that is missing leaves its field alone; for the
+/// clearable fields, `null` clears it (`Some(None)`) — a location removed, a
+/// series turned back into a single event.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventPatch {
     pub calendar_id: Option<String>,
     pub title: Option<String>,
+    #[serde(default, deserialize_with = "clearable")]
     pub description: Option<Option<String>>,
+    #[serde(default, deserialize_with = "clearable")]
     pub location: Option<Option<String>>,
+    #[serde(default, deserialize_with = "clearable")]
     pub starts_at: Option<Option<String>>,
+    #[serde(default, deserialize_with = "clearable")]
     pub ends_at: Option<Option<String>>,
+    #[serde(default, deserialize_with = "clearable")]
     pub starts_on: Option<Option<String>>,
+    #[serde(default, deserialize_with = "clearable")]
     pub ends_on: Option<Option<String>>,
     pub is_all_day: Option<bool>,
     pub tz: Option<String>,
+    #[serde(default, deserialize_with = "clearable")]
     pub rrule: Option<Option<String>>,
+    #[serde(default, deserialize_with = "clearable")]
     pub color: Option<Option<String>>,
+}
+
+/// Serde reads `null` and a missing key alike as `None` for an
+/// `Option<Option<T>>`, so a cleared field never reached the database. Only
+/// called for a key that is present (`default` covers the missing one), so
+/// whatever it reads — `null` included — is a value that was sent.
+fn clearable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// One concrete instance of an event, after recurrence and overrides.
@@ -593,6 +616,10 @@ fn delete_calendar(id: String, state: State<'_, AppState>, app: AppHandle) -> Re
 fn get_event(id: String, state: State<'_, AppState>) -> Result<Event, String> {
     let arc = db(&state);
     let conn = arc.lock().map_err(|e| format!("Lock db: {e}"))?;
+    load_event(&conn, &id)
+}
+
+fn load_event(conn: &Connection, id: &str) -> Result<Event, String> {
     let sql = format!("SELECT {EVENT_COLUMNS} FROM events WHERE id = ?1");
     conn.query_row(&sql, params![id], read_event).map_err(|e| format!("Get event: {e}"))
 }
@@ -673,8 +700,18 @@ fn update_event(
 
 /// The writes behind `update_event`: only the fields the patch carries. An
 /// "All events" edit of a title sends the title alone, so the series keeps
-/// its start and its exceptions.
+/// its start and its exceptions; what a new start or rule does to the
+/// exceptions is `carry_overrides`'.
 fn apply_event_patch(conn: &Connection, id: &str, patch: EventPatch) -> Result<(), String> {
+    let before = load_event(conn, id)?;
+    // A cleared start would leave an event no view can draw.
+    if patch.is_all_day.is_some() || patch.starts_at.is_some() || patch.starts_on.is_some() {
+        validate(
+            patch.is_all_day.unwrap_or(before.is_all_day),
+            patch.starts_at.as_ref().unwrap_or(&before.starts_at),
+            patch.starts_on.as_ref().unwrap_or(&before.starts_on),
+        )?;
+    }
     let rule = match &patch.rrule {
         Some(Some(raw)) => Some(recur::parse(raw)?),
         _ => None,
@@ -683,9 +720,6 @@ fn apply_event_patch(conn: &Connection, id: &str, patch: EventPatch) -> Result<(
     // or has no UNTIL — so the prefilter never keeps an end the rule lost.
     let rrule_until = patch.rrule.as_ref().map(|_| rule.as_ref().and_then(until_text));
     let now = now_iso();
-
-    // Read before the macro below consumes the fields.
-    let series_moved = patch.starts_at.is_some() || patch.rrule.is_some() || patch.starts_on.is_some();
 
     macro_rules! set {
         ($field:expr, $sql:literal) => {
@@ -719,12 +753,112 @@ fn apply_event_patch(conn: &Connection, id: &str, patch: EventPatch) -> Result<(
         .map_err(|e| format!("Update is_all_day: {e}"))?;
     }
 
-    // Editing the series itself invalidates per-instance overrides: they
-    // are keyed by an original start that may no longer be produced, and a
-    // stale one would resurrect a cancelled instance at a random date.
-    if series_moved {
-        conn.execute("DELETE FROM event_overrides WHERE event_id = ?1", params![id])
-            .map_err(|e| format!("Clear overrides: {e}"))?;
+    let after = load_event(conn, id)?;
+    carry_overrides(conn, &before, &after)
+}
+
+/// The local start of a series: its first date, and for a timed one the time
+/// of day every instance repeats.
+fn series_anchor(event: &Event, tz: Tz) -> Result<Option<(NaiveDate, Option<NaiveTime>)>, String> {
+    if event.is_all_day {
+        return match event.starts_on.as_deref() {
+            Some(on) => Ok(Some((parse_date(on)?, None))),
+            None => Ok(None),
+        };
+    }
+    match event.starts_at.as_deref() {
+        Some(at) => {
+            let local = parse_utc(at)?.with_timezone(&tz);
+            Ok(Some((local.date_naive(), Some(local.time()))))
+        }
+        None => Ok(None),
+    }
+}
+
+/// What a change of the series does to its exceptions — cancelled, moved and
+/// edited instances, each keyed by its instance's original start.
+///
+/// A new rule, zone or all-day flag produces other instances, and a stale key
+/// would cancel or move whatever instance happened to land on it later: the
+/// exceptions go. A new start moves every instance by the same wall-clock
+/// distance, so the exceptions move with them — the key, and a moved
+/// instance's own times — and stay on the instance they were made for. One
+/// whose instance the shifted series no longer produces goes.
+fn carry_overrides(conn: &Connection, before: &Event, after: &Event) -> Result<(), String> {
+    let reshaped = before.rrule != after.rrule || before.tz != after.tz || before.is_all_day != after.is_all_day;
+    let clear = || {
+        conn.execute("DELETE FROM event_overrides WHERE event_id = ?1", params![after.id])
+            .map(|_| ())
+            .map_err(|e| format!("Clear overrides: {e}"))
+    };
+    if reshaped {
+        return clear();
+    }
+    let tz = zone(&after.tz);
+    let (Some((old_day, old_time)), Some((new_day, new_time))) = (series_anchor(before, tz)?, series_anchor(after, tz)?)
+    else {
+        return clear();
+    };
+    let days = Duration::days((new_day - old_day).num_days());
+    let clock = match (old_time, new_time) {
+        (Some(old), Some(new)) => new - old,
+        _ => Duration::zero(),
+    };
+    if days.is_zero() && clock.is_zero() {
+        return Ok(());
+    }
+    let Some(rule) = after.rrule.as_deref().map(recur::parse).transpose()? else {
+        return clear();
+    };
+
+    let mut stmt = conn
+        .prepare("SELECT id, occurrence_start, kind, patch_json FROM event_overrides WHERE event_id = ?1")
+        .map_err(|e| format!("Prepare overrides: {e}"))?;
+    let rows = stmt
+        .query_map(params![after.id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+        })
+        .map_err(|e| format!("Query overrides: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("Read overrides: {e}"))?;
+    clear()?;
+
+    let produced = |day: NaiveDate| recur::expand_dates(new_day, &rule, day, day).contains(&day);
+    // A wall-clock instant moved like the series: same days, same minutes on the clock.
+    let shift_instant = |raw: &str| -> Result<String, String> {
+        let local = parse_utc(raw)?.with_timezone(&tz).naive_local() + days + clock;
+        Ok(local_to_utc(local.date(), local.time(), tz).to_rfc3339())
+    };
+    let shift_date = |raw: &str| -> Result<String, String> { Ok((parse_date(raw)? + days).format("%Y-%m-%d").to_string()) };
+
+    for (override_id, key, kind, patch_json) in rows {
+        let old_date = match new_time {
+            None => parse_date(&key)?,
+            Some(_) => parse_utc(&key)?.with_timezone(&tz).date_naive(),
+        };
+        // The same instance, moved; or — when the rule pins the days (BYDAY) —
+        // still on its date at the new time.
+        let Some(date) = [old_date + days, old_date].into_iter().find(|day| produced(*day)) else {
+            continue;
+        };
+        let new_key = match new_time {
+            None => date.format("%Y-%m-%d").to_string(),
+            Some(time) => local_to_utc(date, time, tz).to_rfc3339(),
+        };
+        let mut patch: Value = serde_json::from_str(&patch_json).unwrap_or_else(|_| json!({}));
+        if let Some(fields) = patch.as_object_mut() {
+            for field in ["startsAt", "endsAt", "startsOn", "endsOn"] {
+                let Some(raw) = fields.get(field).and_then(Value::as_str) else { continue };
+                let moved = if field.ends_with("At") { shift_instant(raw)? } else { shift_date(raw)? };
+                fields.insert(field.to_string(), Value::String(moved));
+            }
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO event_overrides (id, event_id, occurrence_start, kind, patch_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![override_id, after.id, new_key, kind, patch.to_string()],
+        )
+        .map_err(|e| format!("Move override: {e}"))?;
     }
     Ok(())
 }
@@ -1920,6 +2054,130 @@ mod tests {
         };
         apply_event_patch(&conn, "standup", later).unwrap();
         assert_eq!(start(), "2026-01-05T09:00:00+00:00");
+        // The cancelled instance moved with its series instead of being dropped.
+        let key: String = conn
+            .query_row("SELECT occurrence_start FROM event_overrides WHERE event_id = 'standup'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(key, "2026-01-12T09:00:00+00:00");
+    }
+
+    #[test]
+    fn a_null_in_a_patch_clears_the_field_and_a_missing_key_leaves_it() {
+        let patch: EventPatch =
+            serde_json::from_str(r#"{"location": null, "rrule": null, "title": "T"}"#).unwrap();
+        assert_eq!(patch.location, Some(None));
+        assert_eq!(patch.rrule, Some(None));
+        assert_eq!(patch.description, None);
+        let patch: EventPatch = serde_json::from_str(r#"{"color": "blue"}"#).unwrap();
+        assert_eq!(patch.color, Some(Some("blue".into())));
+        assert_eq!(patch.location, None);
+    }
+
+    fn series(conn: &Connection, calendar: &str, id: &str, starts_at: &str, rrule: &str) {
+        let input = EventInput {
+            calendar_id: calendar.into(),
+            title: "Series".into(),
+            location: Some("Room 1".into()),
+            starts_at: Some(starts_at.into()),
+            ends_at: Some((parse_utc(starts_at).unwrap() + Duration::minutes(30)).to_rfc3339()),
+            tz: Some("Europe/Berlin".into()),
+            rrule: Some(rrule.into()),
+            ..EventInput::default()
+        };
+        let until = until_text(&recur::parse(rrule).unwrap());
+        insert_event(conn, id, &input, until).unwrap();
+    }
+
+    fn overrides_of(conn: &Connection, id: &str) -> Vec<(String, String, Value)> {
+        let mut stmt = conn
+            .prepare("SELECT occurrence_start, kind, patch_json FROM event_overrides WHERE event_id = ?1 ORDER BY occurrence_start")
+            .unwrap();
+        let rows = stmt
+            .query_map(params![id], |r| {
+                Ok((r.get(0)?, r.get(1)?, serde_json::from_str(&r.get::<_, String>(2)?).unwrap()))
+            })
+            .unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    }
+
+    /// Removing the location or the whole rule through the patch persists;
+    /// a single event has no exceptions left.
+    #[test]
+    fn clearing_the_location_and_the_rule_persists() {
+        let (conn, calendars) = fresh_db();
+        series(&conn, &calendars[0], "s", "2026-01-05T08:00:00+00:00", "FREQ=WEEKLY;UNTIL=20260301");
+        conn.execute(
+            "INSERT INTO event_overrides (id, event_id, occurrence_start, kind) VALUES ('o', 's', '2026-01-12T08:00:00+00:00', 'cancelled')",
+            [],
+        )
+        .unwrap();
+        let patch: EventPatch = serde_json::from_str(r#"{"location": null, "rrule": null}"#).unwrap();
+        apply_event_patch(&conn, "s", patch).unwrap();
+        let (location, rrule, until): (Option<String>, Option<String>, Option<String>) = conn
+            .query_row("SELECT location, rrule, rrule_until FROM events WHERE id = 's'", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap();
+        assert_eq!((location, rrule, until), (None, None, None));
+        assert!(overrides_of(&conn, "s").is_empty());
+
+        // A timed event cannot lose its start.
+        let patch: EventPatch = serde_json::from_str(r#"{"startsAt": null}"#).unwrap();
+        assert!(apply_event_patch(&conn, "s", patch).is_err());
+    }
+
+    /// "All events" one day and one hour later: the cancelled and the moved
+    /// instance stay on the instances they were made for, the moved one's own
+    /// times shifted the same way.
+    #[test]
+    fn moving_a_series_carries_its_exceptions_along() {
+        let (conn, calendars) = fresh_db();
+        // Mondays 09:00 Berlin (08:00Z in winter).
+        series(&conn, &calendars[0], "s", "2026-01-05T08:00:00+00:00", "FREQ=WEEKLY");
+        conn.execute_batch(
+            "INSERT INTO event_overrides (id, event_id, occurrence_start, kind, patch_json) VALUES
+               ('c', 's', '2026-01-12T08:00:00+00:00', 'cancelled', '{}'),
+               ('m', 's', '2026-01-19T08:00:00+00:00', 'moved',
+                '{\"startsAt\":\"2026-01-19T13:00:00+00:00\",\"endsAt\":\"2026-01-19T13:30:00+00:00\"}');",
+        )
+        .unwrap();
+        let later = EventPatch {
+            starts_at: Some(Some("2026-01-06T09:00:00+00:00".into())),
+            ends_at: Some(Some("2026-01-06T09:30:00+00:00".into())),
+            ..EventPatch::default()
+        };
+        apply_event_patch(&conn, "s", later).unwrap();
+        let rows = overrides_of(&conn, "s");
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].0.as_str(), rows[0].1.as_str()), ("2026-01-13T09:00:00+00:00", "cancelled"));
+        assert_eq!((rows[1].0.as_str(), rows[1].1.as_str()), ("2026-01-20T09:00:00+00:00", "moved"));
+        assert_eq!(rows[1].2["startsAt"], "2026-01-20T14:00:00+00:00");
+        assert_eq!(rows[1].2["endsAt"], "2026-01-20T14:30:00+00:00");
+
+        let event = load_event(&conn, "s").unwrap();
+        let overrides: Vec<(String, Override)> = rows
+            .into_iter()
+            .map(|(key, kind, patch)| (key, Override { kind, patch }))
+            .collect();
+        let out = expand(&event, &overrides, utc("2026-01-12T00:00:00Z"), utc("2026-01-21T00:00:00Z"));
+        let starts: Vec<&str> = out.iter().filter_map(|o| o.starts_at.as_deref()).collect();
+        assert_eq!(starts, vec!["2026-01-20T14:00:00+00:00"], "the 13th stays cancelled, the 20th stays moved");
+    }
+
+    /// With the days pinned by BYDAY a later start time keeps every exception
+    /// on its date, at the new time.
+    #[test]
+    fn a_new_time_keeps_exceptions_of_a_byday_series_on_their_dates() {
+        let (conn, calendars) = fresh_db();
+        series(&conn, &calendars[0], "s", "2026-01-05T08:00:00+00:00", "FREQ=WEEKLY;BYDAY=MO,WE");
+        conn.execute(
+            "INSERT INTO event_overrides (id, event_id, occurrence_start, kind) VALUES ('c', 's', '2026-01-07T08:00:00+00:00', 'cancelled')",
+            [],
+        )
+        .unwrap();
+        let later = EventPatch { starts_at: Some(Some("2026-01-05T08:30:00+00:00".into())), ..EventPatch::default() };
+        apply_event_patch(&conn, "s", later).unwrap();
+        assert_eq!(overrides_of(&conn, "s")[0].0, "2026-01-07T08:30:00+00:00");
     }
 
     #[test]

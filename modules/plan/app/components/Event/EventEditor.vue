@@ -211,7 +211,9 @@ async function save(scope: SeriesScope = 'all') {
     } else if (isSeries.value) {
       await events.applyToSeries(props.occurrence, scope, scope === 'all' ? changedFields(payload) : payload)
     } else {
-      await events.update(props.occurrence.eventId, payload)
+      // Only what changed: a null now clears its field, and the form does not
+      // know every stored value (the colour starts empty).
+      await events.update(props.occurrence.eventId, changedFields(payload))
     }
     emit('close')
   } catch (e) {

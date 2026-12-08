@@ -150,7 +150,8 @@ export const useEventsStore = defineStore('plan/events', () => {
       eventId: occ.eventId,
       occurrenceStart: occ.occurrenceStart,
     })
-    const rule = patch.rrule ?? original.rrule
+    // A null rule is "does not repeat": the tail becomes a single event.
+    const rule = patch.rrule !== undefined ? patch.rrule : original.rrule
     await create({
       calendarId: patch.calendarId ?? original.calendarId,
       title: patch.title ?? original.title,

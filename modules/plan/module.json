@@ -51,8 +51,8 @@
           "from": { "type": "string", "description": "Range start, RFC 3339 timestamp, e.g. 2026-09-01T00:00:00Z." },
           "to": { "type": "string", "description": "Range end, RFC 3339 timestamp." },
           "durationMinutes": { "type": "integer", "description": "Minimum slot length in minutes." },
-          "dayStartHour": { "type": "integer", "description": "Working day start hour (0-23); defaults to the app setting." },
-          "dayEndHour": { "type": "integer", "description": "Working day end hour (0-23); defaults to the app setting." }
+          "dayStartHour": { "type": "integer", "description": "Working day start hour (0-23); defaults to 9." },
+          "dayEndHour": { "type": "integer", "description": "Working day end hour (1-24, 24 = midnight at the end of the day); defaults to 18." }
         },
         "required": ["from", "to", "durationMinutes"]
       }
