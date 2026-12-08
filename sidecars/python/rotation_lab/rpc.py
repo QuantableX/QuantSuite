@@ -449,22 +449,36 @@ def _method_live_snapshot(params: dict[str, Any], *, progress=None) -> dict[str,
         get_default_cache(),
         progress=lambda label: progress(label, 0.05),
     )
-    # The coins come from the ranking the next bar runs on: the one the replay's decision at the last closed
-    # bar reads (universe.walk_lists). As of today that bar is yesterday's and the ranking today's; for a past
-    # asOf, whose own bar has closed, it is the next day's.
+    # The coins come from the ranking the replay's decision at the last closed bar reads (universe.walk_lists).
+    # When that ranking is complete before the next bar opens, it is the next bar's: as of today that bar is
+    # yesterday's and the ranking today's; for a past asOf, whose own bar has closed, it is the next day's.
+    # Daily bars on weekly snapshots decide among their own bar's list instead (no `ahead`): on a Sunday the new
+    # list only says what may still be held on the new bar, and a pick outside it goes to cash, as the walk's
+    # forced exit does.
+    def top_n(day):
+        return registry.get_top_n(
+            day,
+            cfg.top_n,
+            source=cfg.ranking_source,
+            exclude_stablecoins=cfg.exclude_stablecoins,
+            exclude_wrapped=cfg.exclude_wrapped,
+            exclude_top_n=cfg.exclude_top_n,
+            resolution=cfg.ranking_resolution,
+            exclude_symbols=cfg.exclude_symbols,
+        )
+
     ranking_day = as_of
+    next_day = None  # the next bar's day, when its list is not the one the decision compares
     if ranking_known_before_open(cfg.cadence, cfg.ranking_resolution):
         ranking_day = min(as_of + dt.timedelta(days=1), now.date())
-    resolved = registry.get_top_n(
-        ranking_day,
-        cfg.top_n,
-        source=cfg.ranking_source,
-        exclude_stablecoins=cfg.exclude_stablecoins,
-        exclude_wrapped=cfg.exclude_wrapped,
-        exclude_top_n=cfg.exclude_top_n,
-        resolution=cfg.ranking_resolution,
-        exclude_symbols=cfg.exclude_symbols,
-    )
+        if cfg.cadence.is_intraday and cfg.ranking_resolution == RankingResolution.WEEKLY:
+            # The backtest reads a weekly ranking a day late on intraday bars (build_universe_timeline's lag).
+            ranking_day -= dt.timedelta(days=1)
+    elif as_of >= now.date():
+        ranking_day, next_day = as_of - dt.timedelta(days=1), as_of
+    else:
+        next_day = min(as_of + dt.timedelta(days=1), now.date())
+    resolved = top_n(ranking_day)
     coins = resolved.coins
     if not coins:
         return {"asOf": as_of.isoformat(), "provider": resolved.provider,
@@ -598,6 +612,12 @@ def _method_live_snapshot(params: dict[str, Any], *, progress=None) -> dict[str,
         best = str(top_scored(scored, points)[0])
     if market_filter["enabled"] and not market_filter["bullish"]:
         best = USD_SYMBOL
+    # What the next bar may hold (weekly snapshots on daily bars): outside it, the walk exits to cash.
+    next_list = None
+    if next_day is not None and next_day != ranking_day:
+        next_list = {c.symbol for c in top_n(next_day).coins}
+        if best not in (None, USD_SYMBOL) and best not in next_list:
+            best = USD_SYMBOL
 
     # NxN matrix over `order`: 1 when the row beats the column, null on the diagonal and for a coin that was
     # not compared (no candle on the closed bar).
@@ -623,6 +643,11 @@ def _method_live_snapshot(params: dict[str, Any], *, progress=None) -> dict[str,
         trend = {s: bool(votes(s, None)[last] == 1) for s in compared}
         portfolio_target = ({USD_SYMBOL: 1.0} if not compared or (market_filter["enabled"] and not market_filter["bullish"])
                             else target_of(compared, {s: scores.get(s, 0) for s in compared}, trend, cfg.portfolio))
+        if next_list is not None:
+            gone = sum(w for s, w in portfolio_target.items() if s != USD_SYMBOL and s not in next_list)
+            if gone > 0:
+                portfolio_target = {s: w for s, w in portfolio_target.items() if s == USD_SYMBOL or s in next_list}
+                portfolio_target[USD_SYMBOL] = portfolio_target.get(USD_SYMBOL, 0.0) + gone
 
     universe = []
     for c in coins:

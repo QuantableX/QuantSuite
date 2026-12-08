@@ -107,11 +107,13 @@ class WalkListTests(unittest.TestCase):
 
 
 class BotPicksWhatTheReplayPicksTests(unittest.TestCase):
+    raw = RAW
+
     @classmethod
     def setUpClass(cls):
         cls.index, cls.frames, ranking = world()
-        cls.ranking = staticmethod(ranking)
-        cls.config = rpc._build_config({**RAW, "startDate": FIRST.isoformat(), "endDate": cls.index[-1].date().isoformat()})
+        cls.ranking = staticmethod(cls.rank_with(ranking))
+        cls.config = rpc._build_config({**cls.raw, "startDate": FIRST.isoformat(), "endDate": cls.index[-1].date().isoformat()})
         cls.timeline = UniverseTimeline([UniverseSnapshot(ts.date(), "test", cls.ranking(ts.date())) for ts in cls.index])
         cls.equity, cls.held, cls.forced, _ = BacktestEngine(registry=object(), ohlcv=object())._simulate(
             cls.config, cls.timeline, cls.frames, [], None)
@@ -136,7 +138,11 @@ class BotPicksWhatTheReplayPicksTests(unittest.TestCase):
              patch.object(rpc, "_notify"), \
              patch.object(rpc, "RankingRegistry", return_value=registry), \
              patch.object(rpc, "OhlcvFetcher", return_value=fetcher):
-            return rpc._method_live_snapshot({"asOf": as_of.isoformat(), "config": RAW})
+            return rpc._method_live_snapshot({"asOf": as_of.isoformat(), "config": self.raw})
+
+    @staticmethod
+    def rank_with(ranking):
+        return ranking
 
     def test_the_walk_never_holds_a_coin_outside_the_days_ranking(self):
         self.assertEqual(self.forced, [])
@@ -199,3 +205,33 @@ class SavedEvaluatorTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WeeklyRankingBotPicksWhatTheReplayPicksTests(BotPicksWhatTheReplayPicksTests):
+    """Daily bars on weekly snapshots (the setting old LCES configs keep): the decision at Saturday's close chooses
+    among Saturday's list, and on Sunday a pick outside the new list goes to cash. The bot at 00:15 UTC on Sunday
+    must do the same, not choose among the new list."""
+
+    raw = {**RAW, "rankingResolution": "weekly"}
+
+    @staticmethod
+    def rank_with(ranking):
+        # A weekly snapshot: every day reads the Sunday on or before it.
+        return lambda day: ranking(day - dt.timedelta(days=(day.weekday() + 1) % 7))
+
+    def test_the_walk_never_holds_a_coin_outside_the_days_ranking(self):
+        for ts, held in self.held.items():
+            if held not in (None, USD_SYMBOL) and not pd.isna(held):
+                self.assertIn(held, [c.symbol for c in self.ranking(ts.date())], ts)
+
+    def test_the_bot_at_the_close_picks_the_replays_next_holding(self):
+        sundays = 0
+        for k in range(230, DAYS - 1):
+            closed, new_day = self.index[k].date(), self.index[k + 1].date()
+            clock = dt.datetime.combine(new_day, dt.time(0, 15), tzinfo=dt.timezone.utc)
+            self.assertEqual(self.live(new_day, clock)["best"], self.held.iloc[k + 1], f"close of {closed}")
+            sundays += new_day.weekday() == 6
+        self.assertGreater(sundays, 20)
+
+    def test_coins_without_a_candle_are_left_out_in_both(self):
+        pass  # covered for daily rankings; weekly compares the bar's own list
