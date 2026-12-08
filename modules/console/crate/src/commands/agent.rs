@@ -24,7 +24,10 @@
 use crate::settings;
 use serde::Serialize;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::AppHandle;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// Output kept per call. Beyond this the tail is dropped and `truncated` says so —
 /// an agent that asked for a build log does not need ten megabytes of it, and the
@@ -35,6 +38,11 @@ const MAX_OUTPUT: usize = 256 * 1024;
 /// passing `timeout_ms: 3_600_000` would reinvent the hang this guards against.
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_TIMEOUT_MS: u64 = 300_000;
+
+/// How long the pipes may stay open after the shell is gone. They normally end
+/// with it; a process the command left running in the background (`start /b`,
+/// a daemon) can hold them, and must not hold the tool call open with them.
+const PIPE_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,6 +99,154 @@ fn clamp(text: Vec<u8>) -> (String, bool) {
     (String::from_utf8_lossy(slice).into_owned(), truncated)
 }
 
+/// What one pipe delivered: at most `MAX_OUTPUT` bytes, and whether more came.
+#[derive(Default)]
+struct Captured {
+    bytes: Vec<u8>,
+    dropped: bool,
+}
+
+type Shared = Arc<Mutex<Captured>>;
+
+/// Read one pipe to its end in the background. Only the first `MAX_OUTPUT` bytes
+/// are kept; the rest is still read and dropped, because a pipe nobody drains
+/// fills up and stalls the command. The buffer is shared so a timeout can hand
+/// back what arrived so far.
+fn drain<R>(pipe: Option<R>, into: Shared) -> tokio::task::JoinHandle<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let Some(mut pipe) = pipe else { return };
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = pipe.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            let mut captured = into.lock().unwrap_or_else(|e| e.into_inner());
+            let room = MAX_OUTPUT.saturating_sub(captured.bytes.len());
+            captured.bytes.extend_from_slice(&chunk[..n.min(room)]);
+            captured.dropped |= n > room;
+        }
+    })
+}
+
+/// stdout, then stderr, within the cap.
+fn collect(stdout: &Shared, stderr: &Shared) -> (String, bool) {
+    let mut bytes = Vec::new();
+    let mut dropped = false;
+    for pipe in [stdout, stderr] {
+        let captured = pipe.lock().unwrap_or_else(|e| e.into_inner());
+        bytes.extend_from_slice(&captured.bytes);
+        dropped |= captured.dropped;
+    }
+    let (text, truncated) = clamp(bytes);
+    (text, truncated || dropped)
+}
+
+/// Kill the shell AND everything it started. Killing only the shell leaves
+/// `npm`'s node (or `cargo`'s rustc) running with nobody watching.
+async fn kill_tree(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        #[cfg(windows)]
+        {
+            let mut taskkill = tokio::process::Command::new("taskkill");
+            taskkill
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .creation_flags(0x08000000)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let _ = taskkill.status().await;
+        }
+        #[cfg(unix)]
+        {
+            // The shell leads its own process group (`process_group(0)` at spawn).
+            let _ = tokio::process::Command::new("kill")
+                .args(["-KILL", &format!("-{pid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+        }
+    }
+    // The shell itself, should the tree kill have missed it.
+    let _ = child.kill().await;
+}
+
+/// Run one command line in a one-shot shell, within `budget` milliseconds.
+async fn execute(command: String, directory: String, budget: u64) -> Result<CommandResult, String> {
+    let (shell, args) = shell_invocation(&command);
+
+    let mut cmd = tokio::process::Command::new(&shell);
+    // CREATE_NO_WINDOW — the release binary has no console; without the flag
+    // every agent command flashes a console window in installed builds.
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd
+        .args(&args)
+        .current_dir(&directory)
+        // Closed, not inherited: a command that asks a question must fail rather
+        // than wait for an answer that cannot come.
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // A last resort should this future be dropped mid-run; the timeout below
+        // kills the whole tree itself.
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("cannot run {shell}: {e}"))?;
+
+    // Both pipes are read at the same time: reading one at a time deadlocks as
+    // soon as the other pipe's buffer fills, and a `cargo build` fills stderr.
+    let stdout = Shared::default();
+    let stderr = Shared::default();
+    let mut readers = [
+        drain(child.stdout.take(), stdout.clone()),
+        drain(child.stderr.take(), stderr.clone()),
+    ];
+
+    // The deadline is the shell's exit, not the pipes' end: a process the
+    // command left running in the background may keep them open for good.
+    let status = match tokio::time::timeout(Duration::from_millis(budget), child.wait()).await {
+        Ok(status) => Some(status.map_err(|e| format!("{command} failed: {e}"))?),
+        Err(_) => {
+            kill_tree(&mut child).await;
+            None
+        }
+    };
+    let _ = tokio::time::timeout(PIPE_GRACE, async {
+        for reader in &mut readers {
+            let _ = reader.await;
+        }
+    })
+    .await;
+    for reader in &readers {
+        reader.abort();
+    }
+
+    let (text, truncated) = collect(&stdout, &stderr);
+    let Some(status) = status else {
+        // Saying so beats an empty success; what it printed so far may say why.
+        let cut = if truncated { " (truncated)" } else { "" };
+        return Err(format!(
+            "timed out after {budget} ms; the command and every process it started were \
+             killed. Output so far{cut}:\n{text}"
+        ));
+    };
+
+    Ok(CommandResult {
+        text,
+        exit_code: status.code(),
+        truncated,
+        cwd: directory,
+        command,
+    })
+}
+
 /// Run one command and return what it printed.
 ///
 /// Refuses unless the setting is on; the refusal names the setting, because an
@@ -123,57 +279,7 @@ pub async fn run_command(
     }
 
     let budget = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS).min(MAX_TIMEOUT_MS);
-    let (shell, args) = shell_invocation(&command);
-
-    let mut cmd = tokio::process::Command::new(&shell);
-    // CREATE_NO_WINDOW — the release binary has no console; without the flag
-    // every agent command flashes a console window in installed builds.
-    #[cfg(windows)]
-    cmd.creation_flags(0x08000000);
-    let child = cmd
-        .args(&args)
-        .current_dir(&directory)
-        // Closed, not inherited: a command that asks a question must fail rather
-        // than wait for an answer that cannot come.
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        // The child dies with the future when the timeout drops it. Without this,
-        // a timed-out `npm install` keeps running with nobody watching.
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| format!("cannot run {shell}: {e}"))?;
-
-    // Both pipes are read by `wait_with_output`, which is why it is used rather
-    // than reading them here: reading one at a time deadlocks as soon as the
-    // other pipe's buffer fills, and a `cargo build` fills stderr.
-    let output = match tokio::time::timeout(
-        std::time::Duration::from_millis(budget),
-        child.wait_with_output(),
-    )
-    .await
-    {
-        Ok(result) => result.map_err(|e| format!("{command} failed: {e}"))?,
-        Err(_) => {
-            // The future owned the child, so it is already being killed; there is
-            // no partial output to hand back. Saying so beats an empty success.
-            return Err(format!(
-                "timed out after {budget} ms and was killed; no output captured"
-            ));
-        }
-    };
-
-    let mut bytes = output.stdout;
-    bytes.extend_from_slice(&output.stderr);
-    let (text, truncated) = clamp(bytes);
-
-    Ok(CommandResult {
-        text,
-        exit_code: output.status.code(),
-        truncated,
-        cwd: directory,
-        command,
-    })
+    execute(command, directory, budget).await
 }
 
 #[cfg(test)]
@@ -216,5 +322,67 @@ mod tests {
         assert_eq!(budget(Some(3_600_000)), MAX_TIMEOUT_MS, "an hour is clamped");
         assert_eq!(budget(None), DEFAULT_TIMEOUT_MS, "no answer means the default");
         assert_eq!(budget(Some(500)), 500, "a short deadline is honoured");
+    }
+
+    #[cfg(windows)]
+    fn alive(pid: u32) -> bool {
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .output()
+            .expect("tasklist runs");
+        String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+    }
+
+    fn here() -> String {
+        std::env::temp_dir().to_string_lossy().into_owned()
+    }
+
+    /// A timeout kills what the shell started too, and hands back what it had
+    /// printed. Killing only the shell left `npm`'s node running.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_timeout_kills_the_whole_tree() {
+        let command = "$p = Start-Process -FilePath ping.exe -ArgumentList '-n','60','127.0.0.1' \
+                       -PassThru -WindowStyle Hidden; Write-Output \"child=$($p.Id)\"; $p.WaitForExit()";
+        let started = std::time::Instant::now();
+        let err = execute(command.into(), here(), 4_000).await.expect_err("it times out");
+        assert!(started.elapsed() < Duration::from_secs(20), "took {:?}", started.elapsed());
+        assert!(err.contains("timed out after 4000 ms"), "{err}");
+        let pid: u32 = err
+            .split("child=")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|pid| pid.parse().ok())
+            .unwrap_or_else(|| panic!("the output so far is handed back: {err}"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while alive(pid) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!alive(pid), "ping.exe {pid} outlived the timeout");
+    }
+
+    /// A process left in the background with the pipes inherited does not hold the
+    /// call open until the timeout once the shell itself has finished.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_background_process_does_not_hold_the_call() {
+        let command = "cmd /c \"start /b ping -n 15 127.0.0.1 >nul\"; Write-Output done";
+        let started = std::time::Instant::now();
+        let result = execute(command.into(), here(), 12_000).await.expect("it finishes");
+        assert!(started.elapsed() < Duration::from_secs(8), "took {:?}", started.elapsed());
+        assert!(result.text.contains("done"), "{}", result.text);
+        assert_eq!(result.exit_code, Some(0));
+    }
+
+    /// Output past the cap is read and dropped, and marked.
+    #[tokio::test]
+    async fn long_output_is_capped_and_marked() {
+        #[cfg(windows)]
+        let command = "[Console]::Out.Write('x' * 400000)";
+        #[cfg(not(windows))]
+        let command = "head -c 400000 /dev/zero | tr '\\0' x";
+        let result = execute(command.into(), here(), 30_000).await.expect("it finishes");
+        assert!(result.truncated);
+        assert_eq!(result.text.len(), MAX_OUTPUT);
     }
 }
