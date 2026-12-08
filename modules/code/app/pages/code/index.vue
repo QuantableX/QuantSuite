@@ -88,8 +88,13 @@ async function openFromExplorer(file: {
   kind: 'text' | 'image'
   /** Set when the explorer's content search sent us here. */
   line?: number
+  /** The explorer could not read it — `content` is only a note then. */
+  error?: string
 }) {
-  await store.openFile(file.path, { content: file.content, kind: file.kind })
+  // An unreadable file is read by the store itself, which opens it read-only
+  // when it fails again: the explorer's note must never become a buffer that
+  // a save writes over the real file.
+  await store.openFile(file.path, { content: file.error ? undefined : file.content, kind: file.kind })
   if (file.line) {
     await nextTick()
     groupRefs.value[store.activeGroupId]?.reveal(file.line)
@@ -356,6 +361,7 @@ onUnmounted(() => {
             @select="applySelection"
             @open="openFromExplorer"
             @deleted="(path: string) => { store.forgetPath(path); bookmarksStore.forgetPath(path) }"
+            @renamed="(move: { from: string; to: string }) => store.renamePath(move.from, move.to)"
           />
         </div>
       </QSidebar>
@@ -389,6 +395,9 @@ onUnmounted(() => {
         />
       </QRightPanel>
     </div>
+
+    <!-- Unsaved edits about to be closed, or a save the disk refused. -->
+    <CodeSavePrompt />
   </div>
 </template>
 

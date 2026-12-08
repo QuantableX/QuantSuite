@@ -39,9 +39,27 @@ const emit = defineEmits<{
    * decides where it goes, which is what lets QuantCanvas, QuantConsole and
    * QuantCode share one explorer and keep their own tabs.
    */
-  (e: 'open', file: { path: string; content: string; kind: 'text' | 'image'; line?: number }): void
+  (
+    e: 'open',
+    file: {
+      path: string
+      content: string
+      kind: 'text' | 'image'
+      line?: number
+      /**
+       * Set when the file could not be read: `content` is then only a note,
+       * and a host that can save must not offer to write it over the file.
+       */
+      error?: string
+    }
+  ): void
   /** A file was deleted from disk, so the host can drop any tab showing it. */
   (e: 'deleted', path: string): void
+  /**
+   * A file or folder was renamed or moved on disk, so the host can move any
+   * tab showing it (or something inside it) along.
+   */
+  (e: 'renamed', move: { from: string; to: string }): void
   /**
    * The host's view changed: a workspace was picked or the General view
    * toggled. The MIDDLE AREA follows this (user, 2026-08-31) — QuantCode
@@ -537,8 +555,8 @@ async function openHit(hit: SearchMatch) {
   try {
     const content = await invoke<string>('plugin:canvas|read_file', { path: hit.path })
     emit('open', { path: hit.path, content, kind: 'text', line: hit.lineNumber })
-  } catch {
-    emit('open', { path: hit.path, content: '', kind: 'text', line: hit.lineNumber })
+  } catch (err) {
+    emit('open', { path: hit.path, content: '', kind: 'text', line: hit.lineNumber, error: String(err) })
   }
 }
 
@@ -587,12 +605,14 @@ async function openFile(node: FileNode) {
     return
   }
 
+  let readError = ''
   try {
     const content = await invoke<string>('plugin:canvas|read_file', { path: node.path })
     emit('open', { path: node.path, content, kind: 'text' })
     return
-  } catch {
+  } catch (err) {
     // Fall through — a relative path from demo data needs the workspace prefix.
+    readError = String(err)
   }
 
   try {
@@ -611,7 +631,7 @@ async function openFile(node: FileNode) {
     // Neither path resolved; say so in the buffer rather than opening nothing.
   }
 
-  emit('open', { path: node.path, content: `// Could not read ${node.name}\n`, kind: 'text' })
+  emit('open', { path: node.path, content: `// Could not read ${node.name}\n`, kind: 'text', error: readError })
 }
 
 async function onNewFileInFolder(node: FileNode) {
@@ -739,9 +759,12 @@ function onRowPointerDown(e: PointerEvent) {
       const fileName = srcNorm.split('/').pop()
       if (fileName && srcNorm !== tgtNorm) {
         const newPath = tgtNorm + '/' + fileName
+        const oldPath = dragSourcePath.value
         try {
-          await invoke('plugin:canvas|rename_file', { oldPath: dragSourcePath.value, newPath })
+          // Refused when the target folder already has an entry of this name.
+          await invoke('plugin:canvas|rename_file', { oldPath, newPath })
           loadFileTree()
+          emit('renamed', { from: oldPath, to: newPath })
         } catch (err) {
           console.error('Failed to move file:', err)
         }
@@ -827,12 +850,14 @@ async function contextAction(action: string) {
       if (!newName || newName === node.name) return
       try {
         const parentDir = getParentDir(node.path)
-        await invoke('plugin:canvas|rename_file', {
-          oldPath: node.path,
-          newPath: parentDir + '/' + newName,
-        })
+        const newPath = parentDir + '/' + newName
+        // Refused when an entry of the new name already exists.
+        await invoke('plugin:canvas|rename_file', { oldPath: node.path, newPath })
         loadFileTree()
-      } catch { /* ignore */ }
+        emit('renamed', { from: node.path, to: newPath })
+      } catch (err) {
+        console.error('Failed to rename:', err)
+      }
       break
     }
     case 'delete': {
