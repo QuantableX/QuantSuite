@@ -1109,7 +1109,9 @@ fn attempt_fund(app: &AppHandle<Wry>, row_id: &str, close: NaiveDate) -> Result<
     let rt = parse_run_time(&settings.run_time)?;
     let public = crate::venues::public(&provider, testnet, MarketType::Spot)?;
     let venue_market = VenueMarket { provider: &provider, testnet, market: MarketType::Spot, quote };
-    let window = window_end(close, rt, settings.retry_hours);
+    // The batch waits for data as long as the most patient of its funds.
+    let retry_hours = batch_rows.iter().map(|r| r.settings.retry_hours).max().unwrap_or(settings.retry_hours);
+    let window = window_end(close, rt, retry_hours);
     let names: HashMap<String, String> = qs_mod_systems::signals::systems(app).into_iter().collect();
 
     // Every fund's decisions. A fund that cannot run gets a day record of its own and stays out of the batch.
