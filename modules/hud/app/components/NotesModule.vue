@@ -1,13 +1,20 @@
 <template>
   <div ref="moduleRef" class="notes-module" :class="{ 'notes-horizontal': horizontal }">
+    <!-- A failed load shows no list at all: an edit of the empty one would
+         be saved over everybody's notes. -->
+    <p v-if="loadError" class="error-msg">
+      The notes could not be loaded ({{ loadError }}). Editing is off so they are not replaced — reopen the
+      overlay to try again.
+    </p>
+
     <!-- Add Section Button -->
-    <button v-if="!horizontal || !sections.length" class="btn btn-primary add-section-btn" @click="createSection()">
+    <button v-if="!loadError && (!horizontal || !sections.length)" class="btn btn-primary add-section-btn" @click="createSection()">
       + New Section
     </button>
 
     <!-- Sections (draggable) -->
     <div
-      v-for="(section, sIdx) in sections"
+      v-for="(section, sIdx) in loadError ? [] : sections"
       :key="section.id"
       v-show="!horizontal || section.id === activeSection?.id"
       class="section"
@@ -256,7 +263,7 @@
       </div>
     </div>
 
-    <p v-if="sections.length === 0" class="empty-hint" style="margin-top: 12px">
+    <p v-if="!loadError && sections.length === 0" class="empty-hint" style="margin-top: 12px">
       Create a section to start taking notes
     </p>
   </div>
@@ -268,6 +275,7 @@ import { useNotes } from '#hud/composables/useNotes'
 const props = defineProps<{ horizontal?: boolean }>()
 const {
   sections,
+  loadError,
   addSection,
   renameSection,
   deleteSection,
@@ -891,6 +899,14 @@ async function copyNoteContent(note: { title: string; content: string }) {
 .note-content::placeholder {
   color: var(--text-secondary);
   opacity: 0.6;
+}
+
+/* --- Load failure --- */
+.error-msg {
+  color: var(--accent-red);
+  text-align: center;
+  font-size: 13px;
+  margin: 8px 0;
 }
 
 /* --- Empty state --- */

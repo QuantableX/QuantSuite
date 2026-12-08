@@ -4,8 +4,12 @@
  * window saves while this one still has a save waiting, neither copy may
  * simply win: adopting theirs drops what was typed here, and saving ours
  * later wipes their change.
+ *
+ * Both windows run every incoming document through this (with nothing changed
+ * here it is the incoming document), and save again when the result holds
+ * edits the incoming one lacks.
  */
-import type { NoteSection, QuickNote } from '@quantsuite/core'
+import type { NoteSection, QuickNote } from './dataplane'
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T

@@ -4,7 +4,7 @@
 // Run: node --test scripts/test-drawer-notes-merge.mjs
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { mergeNoteSections } from '../packages/ui/src/noteSectionsMerge.ts'
+import { mergeNoteSections } from '../packages/core/src/noteSectionsMerge.ts'
 
 const note = (id, title, content = '') => ({ id, title, content })
 const section = (id, notes, name = id) => ({ id, name, collapsed: false, notes })
@@ -65,4 +65,41 @@ test('a note moved here lands once, in its new section', () => {
   local[1].notes.push(moved)
   const merged = mergeNoteSections(base, local, clone(base))
   assert.deepEqual(merged.map((s) => s.notes.map((n) => n.id)), [['b'], ['c', 'a']])
+})
+
+// Two windows (drawer and HUD) saving the whole document. Each merges every
+// incoming document against what it last saw and saves again when its result
+// holds edits the incoming one lacks — the rule both components follow.
+test('two windows saving over each other converge with both edits', () => {
+  const window = (doc) => ({ base: clone(doc), local: clone(doc) })
+  const receive = (w, next, outbox) => {
+    const merged = mergeNoteSections(w.base, w.local, next)
+    w.base = clone(next)
+    w.local = merged
+    if (JSON.stringify(merged) !== JSON.stringify(next)) outbox.push(clone(merged))
+  }
+  const hud = window(base)
+  const drawer = window(base)
+  const writes = []
+
+  hud.local[0].notes[0].content = 'alpha, typed in the HUD'
+  writes.push({ from: hud, doc: clone(hud.local) }) // on its way, overtaken below
+  drawer.local[1].notes[0].title = 'C, renamed in the drawer'
+  const drawerSave = clone(drawer.local)
+
+  // The drawer's save lands first; then the HUD's older one; then any re-saves.
+  const queue = [drawerSave, writes[0].doc]
+  let disk = null
+  for (let i = 0; i < queue.length && i < 20; i++) {
+    disk = queue[i]
+    const resaves = []
+    receive(hud, disk, resaves)
+    receive(drawer, disk, resaves)
+    queue.push(...resaves)
+  }
+  assert.ok(queue.length < 20, 'the windows stop saving')
+  assert.equal(disk[0].notes[0].content, 'alpha, typed in the HUD')
+  assert.equal(disk[1].notes[0].title, 'C, renamed in the drawer')
+  assert.deepEqual(hud.local, disk)
+  assert.deepEqual(drawer.local, disk)
 })

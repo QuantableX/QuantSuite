@@ -6,8 +6,7 @@
  * This surface is browse + capture; heavier editing belongs to the modules.
  */
 import { onMounted, onUnmounted, ref, watch } from 'vue'
-import { dataplaneId, notesStore, type NoteSection } from '@quantsuite/core'
-import { mergeNoteSections } from '../noteSectionsMerge'
+import { dataplaneId, mergeNoteSections, notesStore, type NoteSection } from '@quantsuite/core'
 
 const props = defineProps<{
   /** Bumped by the drawer for quick capture: create a note, focus the title. */
@@ -36,12 +35,16 @@ const selectedNote = () => {
 }
 
 let saveTimer: ReturnType<typeof setTimeout> | null = null
+/** Saves one at a time, in order: a save after a merge has to land after the
+ * one it corrects. */
+let saving: Promise<unknown> = Promise.resolve()
 function persist() {
   if (!loaded.value || loadError.value) return
   if (saveTimer) clearTimeout(saveTimer)
   saveTimer = setTimeout(() => {
     saveTimer = null
-    void notesStore.save(JSON.parse(JSON.stringify(sections.value)))
+    const doc = clone(sections.value)
+    saving = saving.then(() => notesStore.save(doc)).catch((e) => console.warn('Save notes:', e))
   }, 250)
 }
 
@@ -108,12 +111,15 @@ onMounted(async () => {
   const stop = notesStore.onChange((next) => {
     // The document arrived after all: editing is safe again.
     loadError.value = ''
-    // The store echoes this window's own save too. While a save is still
-    // pending, local state holds keystrokes the echo does not — and another
-    // window's change must not be dropped either: merge, note by note.
-    if (saveTimer) sections.value = mergeNoteSections(base, sections.value, next)
-    else if (JSON.stringify(next) !== JSON.stringify(sections.value)) sections.value = next
+    // The store echoes this window's own saves too, and the HUD saves the
+    // whole document: merge note by note against what was last seen, so
+    // neither keystrokes not yet saved here nor the other side's change is lost.
+    const merged = mergeNoteSections(base, sections.value, next)
     base = clone(next)
+    if (JSON.stringify(merged) !== JSON.stringify(sections.value)) sections.value = merged
+    // Edits from here the incoming document lacks — a save on its way may
+    // have been overtaken — are saved (again).
+    if (JSON.stringify(merged) !== JSON.stringify(next)) persist()
   })
   if (disposed) stop()
   else off = stop
