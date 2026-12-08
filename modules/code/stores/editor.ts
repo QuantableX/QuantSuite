@@ -10,7 +10,7 @@
  */
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
-import { bus, qs, samePath } from '@quantsuite/core'
+import { bus, movedPath, pathBelow, qs, samePath } from '@quantsuite/core'
 import type { EditorMarker } from '@quantsuite/ui'
 import type { CodeSession, CodeTab, EditorGroup, PanelTab, TabKind } from '../shared/types'
 
@@ -50,30 +50,8 @@ function fileNameOf(path: string): string {
   return path.split(/[/\\]/).pop() ?? path
 }
 
-/** Forward slashes, no trailing one — the spelling paths are compared in. */
-function slashed(path: string): string {
-  return path.replace(/\\/g, '/').replace(/\/+$/, '')
-}
-
-/**
- * The part of `path` below the folder `root` ("" for `root` itself, "/a/b.ts"
- * inside it), or null outside it. Case-insensitive, like `samePath`.
- */
-export function pathBelow(path: string, root: string): string | null {
-  const p = slashed(path)
-  const r = slashed(root)
-  if (p.toLowerCase() === r.toLowerCase()) return ''
-  return p.toLowerCase().startsWith(r.toLowerCase() + '/') ? p.slice(r.length) : null
-}
-
-/** Where `path` is after `from` was renamed to `to` — null when that move did not touch it. */
-export function movedPath(path: string, from: string, to: string): string | null {
-  const rest = pathBelow(path, from)
-  return rest === null ? null : rest ? slashed(to) + rest : to
-}
-
 /** The key the unsaved-buffer stash uses for a path. */
-const stashKey = (path: string) => slashed(path).toLowerCase()
+const stashKey = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
 
 let counter = 0
 const nextId = (prefix: string) => `${prefix}-${++counter}`
@@ -143,6 +121,10 @@ export const useEditorStore = defineStore('code/editor', () => {
    * or Reload.
    */
   const saveConflict = ref<{ tabId: string; path: string; fileName: string } | null>(null)
+  /** The files `pendingClose` would lose edits in — what the question names. */
+  const pendingCloseNames = computed(() =>
+    pendingClose.value ? unsavedAmong(pendingClose.value.tabIds).map((t) => t.fileName) : []
+  )
 
   /**
    * Unsaved edits of tabs a view switch took off screen, by path. The switch
@@ -888,6 +870,7 @@ export const useEditorStore = defineStore('code/editor', () => {
     workspacePath,
     pendingClose,
     saveConflict,
+    pendingCloseNames,
     // Getters
     activeGroup,
     activeTab,

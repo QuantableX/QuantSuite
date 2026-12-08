@@ -12,11 +12,13 @@ import { createPinia, setActivePinia } from 'pinia'
 registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === '@quantsuite/core') {
-      return { url: 'data:text/javascript,export const { bus, qs, samePath } = globalThis.__qsCore', shortCircuit: true }
+      return { url: 'data:text/javascript,export const { bus, qs, samePath, movedPath, pathBelow } = globalThis.__qsCore', shortCircuit: true }
     }
     return nextResolve(specifier, context)
   },
 })
+
+const { movedPath, pathBelow } = await import('../packages/core/src/paths.ts')
 
 const key = (p) => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
 /** The fake disk: path → text, or an Error for a file that cannot be read. */
@@ -24,6 +26,8 @@ const disk = new Map()
 const writes = []
 const settings = new Map()
 globalThis.__qsCore = {
+  movedPath,
+  pathBelow,
   samePath: (a, b) => !!a && !!b && key(a) === key(b),
   bus: { emit: async () => {}, on: () => () => {} },
   qs: {
@@ -47,7 +51,8 @@ globalThis.__qsCore = {
   },
 }
 
-const { useEditorStore, movedPath } = await import('../modules/code/stores/editor.ts')
+const { useEditorStore } = await import('../modules/code/stores/editor.ts')
+const { useBookmarksStore } = await import('../modules/code/stores/bookmarks.ts')
 
 function setup(files = {}) {
   disk.clear()
@@ -119,6 +124,7 @@ test('closing tabs with unsaved edits asks first', async () => {
   store.closeTab(group.id, a.id)
   assert.ok(tabAt(store, 'C:/w/a.ts'), 'still open while the question is up')
   assert.deepEqual(store.pendingClose?.tabIds, [a.id])
+  assert.deepEqual(store.pendingCloseNames, ['a.ts'])
   await store.resolvePendingClose('cancel')
   assert.ok(tabAt(store, 'C:/w/a.ts'))
 
@@ -215,4 +221,19 @@ test('movedPath follows a folder and leaves look-alike siblings', () => {
   assert.equal(movedPath('C:\\w\\SRC\\x\\y.ts', 'c:/w/src', 'C:/w/lib'), 'C:/w/lib/x/y.ts')
   assert.equal(movedPath('C:/w/src.ts', 'C:/w/src', 'C:/w/lib'), null)
   assert.equal(movedPath('C:/w/src', 'C:/w/src/', 'C:/w/lib'), 'C:/w/lib')
+})
+
+test('bookmarks follow a rename and go with a deleted folder', async () => {
+  setup()
+  const bookmarks = useBookmarksStore()
+  await bookmarks.load('C:/w')
+  bookmarks.toggle('C:/w/src/a.ts', 3)
+  bookmarks.toggle('C:/w/src/sub/b.ts', 7)
+  bookmarks.toggle('C:/w/srcx.ts', 1)
+  bookmarks.renamePath('C:/w/src', 'C:/w/lib')
+  assert.deepEqual(bookmarks.bookmarks.map((b) => [b.path, b.line]), [['C:/w/lib/a.ts', 3], ['C:/w/lib/sub/b.ts', 7], ['C:/w/srcx.ts', 1]])
+  bookmarks.forgetPath('C:/w/lib/sub')
+  assert.deepEqual(bookmarks.bookmarks.map((b) => b.path), ['C:/w/lib/a.ts', 'C:/w/srcx.ts'])
+  bookmarks.forgetPath('C:/w/lib')
+  assert.deepEqual(bookmarks.bookmarks.map((b) => b.path), ['C:/w/srcx.ts'])
 })

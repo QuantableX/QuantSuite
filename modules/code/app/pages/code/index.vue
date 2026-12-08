@@ -101,6 +101,19 @@ async function openFromExplorer(file: {
   }
 }
 
+// ── Questions before edits could be lost ──
+
+const promptQuestion = computed(() => {
+  if (store.saveConflict) return { kind: 'conflict' as const, fileNames: [store.saveConflict.fileName] }
+  if (store.pendingClose) return { kind: 'close' as const, fileNames: store.pendingCloseNames }
+  return null
+})
+
+function onPromptAnswer(choice: string) {
+  if (store.saveConflict) void store.resolveSaveConflict(choice as 'overwrite' | 'reload' | 'cancel')
+  else void store.resolvePendingClose(choice as 'save' | 'discard' | 'cancel')
+}
+
 /**
  * Jump to a place in a file — the problems panel and search results both land
  * here. The file is opened if it is not already, then revealed once the group
@@ -361,7 +374,7 @@ onUnmounted(() => {
             @select="applySelection"
             @open="openFromExplorer"
             @deleted="(path: string) => { store.forgetPath(path); bookmarksStore.forgetPath(path) }"
-            @renamed="(move: { from: string; to: string }) => store.renamePath(move.from, move.to)"
+            @renamed="(move: { from: string; to: string }) => { store.renamePath(move.from, move.to); bookmarksStore.renamePath(move.from, move.to) }"
           />
         </div>
       </QSidebar>
@@ -397,7 +410,7 @@ onUnmounted(() => {
     </div>
 
     <!-- Unsaved edits about to be closed, or a save the disk refused. -->
-    <CodeSavePrompt />
+    <CodeSavePrompt :question="promptQuestion" @answer="onPromptAnswer" />
   </div>
 </template>
 

@@ -1,75 +1,69 @@
 <script setup lang="ts">
 /**
- * The two questions QuantCode asks before edits could be lost: closing tabs
+ * The two questions an editor asks before edits could be lost: closing files
  * with unsaved changes (Save / Don't Save / Cancel), and a save refused
- * because the file changed on disk since it was opened here (Overwrite /
- * Reload / Cancel). The store holds the question; this only shows it.
+ * because the file changed on disk since it was opened (Overwrite / Reload /
+ * Cancel). The host's store holds the question; this only shows it — QuantCode
+ * and QuantCanvas' editors both mount it.
  */
-import { useEditorStore } from '#code-root/stores/editor'
+const props = defineProps<{
+  question: { kind: 'conflict' | 'close'; fileNames: string[] } | null
+}>()
 
-const store = useEditorStore()
-
-/** The files a close would lose edits in — for the message. */
-const closingNames = computed(() => {
-  const pending = store.pendingClose
-  if (!pending) return []
-  const ids = new Set(pending.tabIds)
-  const names: string[] = []
-  for (const tab of store.groups.flatMap((g) => g.tabs)) {
-    if (ids.has(tab.id) && !tab.readOnly && store.isDirty(tab) && !names.includes(tab.fileName)) names.push(tab.fileName)
-  }
-  return names
-})
+const emit = defineEmits<{
+  /** conflict: 'overwrite' | 'reload' | 'cancel'; close: 'save' | 'discard' | 'cancel'. */
+  (e: 'answer', choice: string): void
+}>()
 
 const primary = ref<HTMLButtonElement | null>(null)
 watch(
-  () => !!store.pendingClose || !!store.saveConflict,
-  async (open) => {
-    if (!open) return
+  () => props.question,
+  async (question) => {
+    if (!question) return
     await nextTick()
     primary.value?.focus()
   }
 )
 
-function cancel() {
-  if (store.saveConflict) void store.resolveSaveConflict('cancel')
-  else void store.resolvePendingClose('cancel')
-}
+const names = computed(() => props.question?.fileNames ?? [])
 </script>
 
 <template>
   <Teleport to="body">
-    <div v-if="store.saveConflict" class="sp-overlay" @click.self="cancel" @keydown.esc="cancel">
-      <div class="sp-box" role="alertdialog" aria-labelledby="sp-title">
-        <div id="sp-title" class="sp-title">{{ store.saveConflict.fileName }} changed on disk</div>
+    <div
+      v-if="question"
+      class="sp-overlay"
+      @click.self="emit('answer', 'cancel')"
+      @keydown.esc="emit('answer', 'cancel')"
+    >
+      <div v-if="question.kind === 'conflict'" class="sp-box" role="alertdialog" aria-labelledby="sp-title">
+        <div id="sp-title" class="sp-title">{{ names[0] }} changed on disk</div>
         <p class="sp-desc">
-          It was changed outside QuantCode after you opened it. Overwrite replaces it with your
+          It was changed outside this editor after you opened it. Overwrite replaces it with your
           version; Reload drops your edits and shows the file as it is now.
         </p>
         <div class="sp-actions">
-          <button class="sp-btn" @click="cancel">Cancel</button>
-          <button class="sp-btn" @click="store.resolveSaveConflict('reload')">Reload</button>
-          <button ref="primary" class="sp-btn sp-btn--primary" @click="store.resolveSaveConflict('overwrite')">
+          <button class="sp-btn" @click="emit('answer', 'cancel')">Cancel</button>
+          <button class="sp-btn" @click="emit('answer', 'reload')">Reload</button>
+          <button ref="primary" class="sp-btn sp-btn--primary" @click="emit('answer', 'overwrite')">
             Overwrite
           </button>
         </div>
       </div>
-    </div>
 
-    <div v-else-if="store.pendingClose" class="sp-overlay" @click.self="cancel" @keydown.esc="cancel">
-      <div class="sp-box" role="alertdialog" aria-labelledby="sp-title">
+      <div v-else class="sp-box" role="alertdialog" aria-labelledby="sp-title">
         <div id="sp-title" class="sp-title">
-          <template v-if="closingNames.length === 1">Save changes to {{ closingNames[0] }}?</template>
-          <template v-else>Save changes to {{ closingNames.length }} files?</template>
+          <template v-if="names.length === 1">Save changes to {{ names[0] }}?</template>
+          <template v-else>Save changes to {{ names.length }} files?</template>
         </div>
         <p class="sp-desc">
-          <template v-if="closingNames.length > 1">{{ closingNames.join(', ') }}. </template>
+          <template v-if="names.length > 1">{{ names.join(', ') }}. </template>
           Your changes are lost if you don't save them.
         </p>
         <div class="sp-actions">
-          <button class="sp-btn" @click="cancel">Cancel</button>
-          <button class="sp-btn" @click="store.resolvePendingClose('discard')">Don't Save</button>
-          <button ref="primary" class="sp-btn sp-btn--primary" @click="store.resolvePendingClose('save')">
+          <button class="sp-btn" @click="emit('answer', 'cancel')">Cancel</button>
+          <button class="sp-btn" @click="emit('answer', 'discard')">Don't Save</button>
+          <button ref="primary" class="sp-btn sp-btn--primary" @click="emit('answer', 'save')">
             Save
           </button>
         </div>
