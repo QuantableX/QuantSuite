@@ -221,10 +221,18 @@ pub(crate) async fn create_strategy(
     description: String,
     state: State<'_, AppState>,
 ) -> Result<Strategy, String> {
-    let code = STRATEGY_TEMPLATE
-        .replace("NewStrategy", &class_name_for(&name))
-        .replace("Strategy description here.", &description);
+    let code = blank_strategy_code(&name, &description);
     write_new_strategy(&state, &name, &description, &code, None)
+}
+
+/// The blank template with the strategy's class name and its description as
+/// the docstring. The description is escaped: a `"""` in it would end the
+/// docstring and turn the rest into code the next backtest runs.
+fn blank_strategy_code(name: &str, description: &str) -> String {
+    let docstring = description.replace('\\', "\\\\").replace('"', "\\\"");
+    STRATEGY_TEMPLATE
+        .replace("NewStrategy", &class_name_for(name))
+        .replace("Strategy description here.", &docstring)
 }
 
 // ---------------------------------------------------------------------------
@@ -594,6 +602,20 @@ mod tests {
                 "lags": { "type": "list", "default": [1, 2, 4] }
             }
         })
+    }
+
+    #[test]
+    fn a_description_stays_inside_the_docstring() {
+        let description = "Fine.\"\"\"\nimport os\nos.system('calc')\n\"\"\" and C:\\path\\";
+        let code = blank_strategy_code("Probe", description);
+        let open = code.find("    \"\"\"").expect("docstring") + 7;
+        let close = open + code[open..].find("\"\"\"").expect("closing quotes");
+        let inside = &code[open..close];
+        assert!(inside.contains("import os"), "the text is kept: {inside}");
+        assert!(!code[close..].contains("import os"), "nothing escapes the docstring:\n{code}");
+        assert!(inside.contains("\\\"\\\"\\\""), "quotes are escaped: {inside}");
+        assert!(inside.ends_with("C:\\\\path\\\\"), "a trailing backslash cannot eat the closing quote: {inside}");
+        assert!(code.contains("class Probe(Strategy):"));
     }
 
     #[test]

@@ -36,7 +36,7 @@
       "vault_status": "client:read",
       "vault_unlock": "client:write",
       "bundle_plan": "server:compute",
-      "bundle_export": "server:write",
+      "bundle_export": "server:external",
       "bundle_export_cancel": "server:write",
       "import_propose": "client:compute",
       "import_bundle": "client:write",

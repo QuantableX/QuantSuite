@@ -10,7 +10,7 @@
 //! audit log, keyed calls run once, and each side-effect class has its
 //! timeout. Revoking a device drops its connections at once.
 
-use crate::authz::{check_data, decide, filter_result, Decision, DeviceRole, Effect, Manifest};
+use crate::authz::{check_data, check_paths, decide, filter_result, Decision, DeviceRole, Effect, Manifest};
 use crate::events::{EventItem, EventLog};
 use crate::files::{self, FileRoots};
 use crate::identity::Identity;
@@ -745,7 +745,8 @@ impl Hub {
                 reply_result(out, id, Err(CallError::new("step_up_required", "Enter the server PIN to do this from another device."))).await;
             }
             Decision::Allow => {
-                if let Err(why) = check_data(&self.manifest, &cmd, &args) {
+                let transfers = self.config.files.as_ref().map(|f| f.transfers.as_path());
+                if let Err(why) = check_data(&self.manifest, &cmd, &args).and_then(|()| check_paths(transfers, &cmd, &args)) {
                     self.audit(Some(&device), &cmd, "denied", Some(&why));
                     reply_result(out, id, Err(CallError::new("denied", why))).await;
                     return;

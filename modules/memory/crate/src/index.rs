@@ -472,6 +472,36 @@ pub fn upsert_from_file(conn: &Connection, file: &FileRecord<'_>) -> Result<Stri
     Ok(id)
 }
 
+/// A memory's file moved (a rename): its row follows to `new_rel_path`, so
+/// re-indexing the new file finds its own id there instead of a stale row
+/// that still claims it — which would push the file onto a new path-derived
+/// id and leave the old row answering for the links.
+pub fn move_row(conn: &Connection, id: &str, new_rel_path: &str) -> Result<(), String> {
+    let scope: Option<String> = conn
+        .query_row("SELECT scope FROM memories WHERE id = ?1", params![id], |r| r.get(0))
+        .optional()
+        .map_err(|e| format!("Find memory row: {e}"))?;
+    let Some(scope) = scope else { return Ok(()) };
+    // A row left at the target by a file that is gone gives way.
+    let stale: Option<String> = conn
+        .query_row(
+            "SELECT id FROM memories WHERE scope = ?1 AND rel_path = ?2 AND id <> ?3",
+            params![scope, new_rel_path, id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Check target row: {e}"))?;
+    if let Some(stale) = stale {
+        remove_by_id(conn, &stale)?;
+    }
+    conn.execute(
+        "UPDATE memories SET rel_path = ?2, slug = ?3 WHERE id = ?1",
+        params![id, new_rel_path, file_stem(new_rel_path).to_lowercase()],
+    )
+    .map_err(|e| format!("Move memory row: {e}"))?;
+    Ok(())
+}
+
 pub fn remove_by_id(conn: &Connection, id: &str) -> Result<(), String> {
     conn.execute("DELETE FROM links WHERE source_id = ?1", params![id])
         .map_err(|e| format!("Remove links: {e}"))?;
@@ -515,7 +545,21 @@ pub fn resolve_links(conn: &Connection) -> Result<(), String> {
 
 // ─── Vault scan ───────────────────────────────────────────────────────────
 
+/// How many folders deep a scan goes: a vault is a handful of levels, a link
+/// cycle is endless.
+const MAX_SCAN_DEPTH: usize = 32;
+
 fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    collect_files_in(dir, out, 0, &mut HashSet::new());
+}
+
+/// A junction or symlink back up the tree (`vault/loop -> vault`) would
+/// recurse until the stack overflows: every real folder is walked once, and
+/// never deeper than [`MAX_SCAN_DEPTH`].
+fn collect_files_in(dir: &Path, out: &mut Vec<PathBuf>, depth: usize, seen: &mut HashSet<PathBuf>) {
+    if depth > MAX_SCAN_DEPTH || !seen.insert(fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())) {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -525,7 +569,7 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
             continue;
         }
         if path.is_dir() {
-            collect_files(&path, out);
+            collect_files_in(&path, out, depth + 1, seen);
         } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) {
             out.push(path);
         }
@@ -1230,6 +1274,33 @@ mod tests {
         let ghost = graph.nodes.iter().find(|n| n.missing).expect("ghost node");
         assert_eq!(ghost.title, "Missing Piece");
         assert!(graph.edges.iter().any(|e| e.target == ghost.id));
+    }
+
+    /// A folder link back up the tree (a junction on Windows) is walked once,
+    /// not until the stack or the path length gives out.
+    #[test]
+    fn a_link_cycle_in_the_vault_is_scanned_once() {
+        let conn = mem_conn();
+        let dir = std::env::temp_dir().join(format!("qm-cycle-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).expect("mkdir");
+        fs::write(dir.join("sub/note.md"), "# Note\n\nText").expect("write");
+        let link = dir.join("sub").join("loop");
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&dir)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&dir, &link).is_ok();
+        assert!(linked, "could not create the folder link");
+
+        let report = scan_vault(&conn, &dir, "general").expect("scan");
+        assert_eq!(report.total, 1, "the note once, not once per lap of the cycle");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

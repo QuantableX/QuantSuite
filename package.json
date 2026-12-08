@@ -27,6 +27,7 @@
     "test:progress": "node --test scripts/test-progress-board.mjs scripts/test-progress-hosts.mjs scripts/test-progress-browser.mjs",
     "test:script": "node --test scripts/test-script-workbench.mjs",
     "test:seam": "node --test scripts/test-seam-routing.mjs",
+    "test:sanitize": "node --test scripts/test-sanitize.mjs",
     "check:distribution": "node scripts/check-distribution.mjs",
     "test:distribution": "node --test scripts/test-distribution.mjs",
     "test:systems": "node --test scripts/test-systems-queue.mjs scripts/test-systems-groups.mjs",

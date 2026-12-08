@@ -704,6 +704,28 @@ pub struct Opened {
     pub secrets: Vec<(String, Zeroizing<Vec<u8>>)>,
 }
 
+/// A tar entry's name as a path inside the staging folder. A bundle comes
+/// from another machine: an absolute name (`/x`, `C:/x`, `//server/x`), a
+/// drive-relative one (`C:x`), `..` or an alternate data stream would write
+/// outside the folder, so any of them refuses the bundle.
+fn entry_path(name: &str) -> Result<PathBuf, String> {
+    let unsafe_path = || format!("unsafe path in the bundle: {name}");
+    if name.is_empty() || name.starts_with('/') {
+        return Err(unsafe_path());
+    }
+    let mut rel = PathBuf::new();
+    for part in name.split('/').filter(|p| !p.is_empty()) {
+        if part == "." || part == ".." || part.contains(':') {
+            return Err(unsafe_path());
+        }
+        rel.push(part);
+    }
+    if rel.as_os_str().is_empty() || !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return Err(unsafe_path());
+    }
+    Ok(rel)
+}
+
 /// Open and verify a bundle: the passphrase, every chunk, every file's
 /// checksum against the manifest. With `unpack_to`, the files are written
 /// there (`<root>/<path>`) — a staging folder, never a live data root.
@@ -758,14 +780,12 @@ pub fn open(bundle: &Path, passphrase: &str, unpack_to: Option<&Path>) -> Result
             sealed = serde_json::from_slice(&body).map_err(|e| format!("secrets: {e}"))?;
             continue;
         }
-        if name.contains("..") {
-            return Err(format!("unsafe path in the bundle: {name}"));
-        }
+        let rel = entry_path(&name)?;
         let mut hash = Sha256::new();
         let mut size = 0u64;
         let mut out = match unpack_to {
             Some(dir) => {
-                let target = dir.join(&name);
+                let target = dir.join(&rel);
                 if let Some(parent) = target.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
@@ -844,6 +864,15 @@ mod tests {
 
     fn secrets() -> Vec<(String, Zeroizing<Vec<u8>>)> {
         vec![("algo/exchange/e1".into(), Zeroizing::new(b"{\"api_secret\":\"SK-very-secret\"}".to_vec()))]
+    }
+
+    #[test]
+    fn entry_names_stay_inside_the_staging_folder() {
+        assert_eq!(entry_path("data/modules/notes/notes.md").unwrap(), Path::new("data").join("modules").join("notes").join("notes.md"));
+        assert_eq!(entry_path("data//x.db").unwrap(), Path::new("data").join("x.db"));
+        for bad in ["/etc/passwd", "C:/Windows/win.ini", "C:x.md", "//server/share/x", "data/../../x", "data/./x", "..", "", "data/x.md:stream", "/"] {
+            assert!(entry_path(bad).is_err(), "{bad:?} must be refused");
+        }
     }
 
     fn run(root: &Path, dest: &Path, pass: &str, opts: &ExportOptions) -> Result<(PathBuf, Manifest), String> {

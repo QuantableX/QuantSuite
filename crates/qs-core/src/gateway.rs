@@ -886,6 +886,7 @@ pub async fn remote_call<R: Runtime>(app: &AppHandle<R>, cmd: String, args: Valu
     let timeout = Manifest::bundled().timeout(&cmd).map(|t| t + Duration::from_secs(10)).unwrap_or_else(|| client_timeout(effect));
     let key = matches!(effect, Effect::Write | Effect::External).then(client::new_key);
     let session = link.session(Duration::from_secs(3)).await.ok_or_else(|| link.unreachable())?;
+    let sent_to = session.welcome.epoch;
     match session.call_with(&cmd, args.clone(), CallOptions { key: key.clone(), timeout }).await {
         Ok(v) => Ok(v),
         Err(e) if key.is_some() && (e.code == "timeout" || e.code == "closed") => {
@@ -894,6 +895,12 @@ pub async fn remote_call<R: Runtime>(app: &AppHandle<R>, cmd: String, args: Valu
                 serde_json::json!({ "code": "unknown", "message": "The connection dropped during this change; the server could not be asked whether it took effect. Check before trying again." })
             };
             let again = link.session(Duration::from_secs(30)).await.ok_or_else(unsure)?;
+            // The server keeps keyed calls in memory: after a restart (a new
+            // epoch) its "unknown" no longer means the call never arrived, and
+            // sending it again could run a change twice.
+            if again.welcome.epoch != sent_to {
+                return Err(serde_json::json!({ "code": "unknown", "message": "The server restarted during this change, so it cannot tell whether it took effect. Check before trying again." }));
+            }
             match again.outcome(&key, timeout).await {
                 Ok(v) => Ok(v),
                 // It never arrived: sending it now is safe (same key).

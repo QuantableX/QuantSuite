@@ -35,6 +35,13 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T |
 
 export const GENERAL_SCOPE = 'general'
 
+/** How `update_memory` refuses a save from an older revision (the crate's
+ *  STALE_REVISION): an agent or another window wrote since the text loaded. */
+const STALE_REVISION = 'Memory changed since it was opened.'
+export function isStaleRevision(error: unknown): boolean {
+  return String(error).includes(STALE_REVISION)
+}
+
 function readStoredScope(): string {
   try {
     return localStorage.getItem('qm-scope') || GENERAL_SCOPE
@@ -280,8 +287,10 @@ export const useVaultStore = defineStore('memory/vault', {
       return meta
     },
 
-    async saveBody(identifier: string, body: string): Promise<MemoryMeta | null> {
-      const meta = await call<MemoryMeta>('plugin:memory|update_memory', { identifier, body })
+    /** `revision` is the file revision the text was loaded from: a save over a
+     *  file that changed since is refused (see `isStaleRevision`). */
+    async saveBody(identifier: string, body: string, revision?: string | null): Promise<MemoryMeta | null> {
+      const meta = await call<MemoryMeta>('plugin:memory|update_memory', { identifier, body, revision: revision ?? null })
       if (meta && this.activeDoc?.meta.id === meta.id) {
         this.activeDoc.meta = meta
         void this.refreshActive()

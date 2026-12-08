@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::path::{Component, Path};
 use std::sync::OnceLock;
 
 /// What a paired device may do.
@@ -258,6 +259,50 @@ pub fn check_data(manifest: &Manifest, cmd: &str, args: &Value) -> Result<(), St
     }
 }
 
+/// Calls that write a file into a folder the caller names: from another
+/// device only into the transfers folder (§6.5), where the device fetches the
+/// result — never beside the server's own files. `transfers` is `None` when
+/// the server offers no files.
+pub fn check_paths(transfers: Option<&Path>, cmd: &str, args: &Value) -> Result<(), String> {
+    let dest = match cmd {
+        "plugin:qs|bundle_export" => arg(args, &["dest_dir"]).unwrap_or_default(),
+        _ => return Ok(()),
+    };
+    let Some(transfers) = transfers else {
+        return Err(format!("{cmd} needs the server's transfers folder, and this server offers no files"));
+    };
+    if inside(transfers, Path::new(dest)) {
+        Ok(())
+    } else {
+        Err(format!("From another device, {cmd} writes only into the server's transfers folder ({})", transfers.display()))
+    }
+}
+
+/// Whether `path` lies in `folder`, after resolving the links on the part of
+/// it that exists. Relative paths and `..` never count.
+fn inside(folder: &Path, path: &Path) -> bool {
+    if !path.is_absolute() || path.components().any(|c| !matches!(c, Component::Normal(_) | Component::RootDir | Component::Prefix(_))) {
+        return false;
+    }
+    let _ = std::fs::create_dir_all(folder);
+    let Ok(folder) = std::fs::canonicalize(folder) else { return false };
+    // The deepest existing ancestor, resolved; the rest appended as typed.
+    let mut existing = path.to_path_buf();
+    let mut rest = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name().map(|n| n.to_os_string()) else { return false };
+        rest.push(name);
+        if !existing.pop() {
+            return false;
+        }
+    }
+    let Ok(mut resolved) = std::fs::canonicalize(&existing) else { return false };
+    for name in rest.into_iter().rev() {
+        resolved.push(name);
+    }
+    resolved.starts_with(&folder)
+}
+
 /// Results that could list other data are cut to the server's modules.
 pub fn filter_result(manifest: &Manifest, cmd: &str, result: Value) -> Value {
     match (cmd, result) {
@@ -345,6 +390,51 @@ pub(crate) mod tests {
         assert!(ok("plugin:notes|list_notes", serde_json::json!({})), "other commands are not data commands");
         let found = serde_json::json!([{ "id": "notes:note:1", "module": "notes" }, { "id": "core:workspace:1", "module": "core" }]);
         assert_eq!(filter_result(&m, "plugin:qs|search_entities", found).as_array().unwrap().len(), 1);
+    }
+
+    /// Commands that run code the caller supplies (a script's import, a
+    /// strategy file, the interpreter path) and the export of every secret
+    /// need Full trust and the PIN; reading, computing on the server's own
+    /// code and linting (an AST, no import) stay open.
+    #[test]
+    fn code_and_secrets_need_full_trust_and_the_pin() {
+        let m = Manifest::bundled();
+        use Decision::*;
+        for cmd in [
+            "plugin:script|check_script",
+            "plugin:script|save_script",
+            "plugin:script|research_candidate",
+            "plugin:algo|save_strategy",
+            "plugin:algo|update_settings",
+            "plugin:qs|bundle_export",
+        ] {
+            assert_eq!(decide(m, DeviceRole::Full, cmd), StepUp, "{cmd}");
+            assert!(matches!(decide(m, DeviceRole::NoTrading, cmd), Deny(_)), "{cmd}");
+            assert!(matches!(decide(m, DeviceRole::ReadOnly, cmd), Deny(_)), "{cmd}");
+        }
+        for cmd in ["plugin:script|lint_script", "plugin:algo|run_backtest", "plugin:algo|validate_strategy", "plugin:script|read_script"] {
+            assert_eq!(decide(m, DeviceRole::ReadOnly, cmd), Allow, "{cmd}");
+        }
+        // The full check runs longer than an external call's default.
+        assert_eq!(m.timeout("plugin:script|check_script"), Some(std::time::Duration::from_secs(1800)));
+    }
+
+    #[test]
+    fn an_export_from_another_device_lands_in_the_transfers_folder() {
+        let dir = std::env::temp_dir().join(format!("qs-authz-{}", std::process::id()));
+        let transfers = dir.join("transfers");
+        std::fs::create_dir_all(&transfers).unwrap();
+        let export = |dest: &Path| check_paths(Some(&transfers), "plugin:qs|bundle_export", &serde_json::json!({ "dest_dir": dest }));
+        assert!(export(&transfers).is_ok());
+        assert!(export(&transfers.join("exports").join("today")).is_ok(), "a new folder inside");
+        assert!(export(&dir).is_err(), "beside the transfers folder");
+        assert!(export(&dir.join("Desktop")).is_err());
+        assert!(export(&transfers.join("..").join("elsewhere")).is_err(), "no way out with ..");
+        assert!(export(Path::new("transfers")).is_err(), "relative paths mean nothing remotely");
+        assert!(check_paths(Some(&transfers), "plugin:qs|bundle_export", &serde_json::json!({})).is_err(), "no folder named");
+        assert!(check_paths(None, "plugin:qs|bundle_export", &serde_json::json!({ "dest_dir": transfers })).is_err());
+        assert!(check_paths(None, "plugin:notes|list_notes", &serde_json::json!({})).is_ok(), "other calls carry no paths");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

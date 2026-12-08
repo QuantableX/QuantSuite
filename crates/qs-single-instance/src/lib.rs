@@ -21,6 +21,10 @@
 //! `SendMessageTimeoutW` with `SMTO_ABORTIFHUNG` bounds it: the handshake
 //! either lands or gives up, and the second process exits in both cases.
 //!
+//! One more change on the receiving side (review 2026-12-08): the message is
+//! read within its stated length (`cbData`), not up to a NUL that any other
+//! process sending `WM_COPYDATA` to the window may leave out.
+//!
 //! Off Windows the plugin is upstream's, unchanged — the bug is a Win32 one and
 //! has no counterpart there.
 
@@ -58,10 +62,37 @@ pub fn destroy<R: Runtime, M: Manager<R>>(manager: &M) {
     tauri_plugin_single_instance::destroy(manager);
 }
 
+/// The second launch's `cwd|arg|arg…` as the running instance received it:
+/// the bytes up to the first NUL (the sender appends one), lossily decoded.
+#[cfg(any(windows, test))]
+fn parse_payload(bytes: &[u8]) -> (String, Vec<String>) {
+    let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+    let data = String::from_utf8_lossy(&bytes[..end]);
+    let mut parts = data.split('|');
+    let cwd = parts.next().unwrap_or_default().to_string();
+    (cwd, parts.map(str::to_string).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_payload;
+
+    #[test]
+    fn the_payload_is_read_within_its_length() {
+        let (cwd, args) = parse_payload(b"C:\\Work|quantsuite.exe|--hidden\0");
+        assert_eq!(cwd, "C:\\Work");
+        assert_eq!(args, vec!["quantsuite.exe", "--hidden"]);
+        // No terminating NUL: the slice ends the text, nothing past it is read.
+        assert_eq!(parse_payload(b"C:\\Work|a").1, vec!["a"]);
+        assert_eq!(parse_payload(b""), (String::new(), Vec::new()));
+        assert_eq!(parse_payload(b"\0junk").0, "");
+        assert_eq!(parse_payload(b"C:\\W|\xff").1, vec!["\u{fffd}"]);
+    }
+}
+
 #[cfg(windows)]
 mod windows_impl {
     use super::SingleInstanceCallback;
-    use std::ffi::CStr;
     use tauri::{
         plugin::{self, TauriPlugin},
         AppHandle, Manager, RunEvent, Runtime,
@@ -222,13 +253,15 @@ mod windows_impl {
 
             WM_COPYDATA => {
                 let cds_ptr = lparam as *const COPYDATASTRUCT;
-                if (*cds_ptr).dwData == WMCOPYDATA_SINGLE_INSTANCE_DATA {
+                if !cds_ptr.is_null() && (*cds_ptr).dwData == WMCOPYDATA_SINGLE_INSTANCE_DATA {
+                    // Any process on the desktop can send this message: read
+                    // exactly the `cbData` bytes it says it sent, never up to
+                    // a NUL that may not be there (upstream used `CStr`).
+                    let (ptr, len) = ((*cds_ptr).lpData as *const u8, (*cds_ptr).cbData as usize);
+                    let bytes = if ptr.is_null() || len == 0 { &[][..] } else { std::slice::from_raw_parts(ptr, len) };
+                    let (cwd, args) = super::parse_payload(bytes);
                     let userdata = UserData::<R>::from_hwnd(hwnd);
-                    let data = CStr::from_ptr((*cds_ptr).lpData as _).to_string_lossy();
-                    let mut s = data.split('|');
-                    let cwd = s.next().unwrap_or_default();
-                    let args = s.map(|s| s.to_string()).collect();
-                    userdata.run_callback(args, cwd.to_string());
+                    userdata.run_callback(args, cwd);
                 }
                 1
             }

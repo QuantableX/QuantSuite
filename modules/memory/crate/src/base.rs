@@ -361,6 +361,13 @@ pub fn normalize_rel(input: &str, workspace_root: &Path) -> String {
     }
 }
 
+/// Whether a normalized path stays inside the workspace. `root.join` leaves
+/// the folder for a `..`, a drive (`C:/x`, `C:x`) or a stream (`a.rs:x`), so
+/// a path with any of them names nothing a base document describes.
+pub fn inside_workspace(rel: &str) -> bool {
+    rel == ROOT || rel.split('/').all(|part| !part.is_empty() && part != "." && part != ".." && !part.contains(':'))
+}
+
 /// The unit responsible for a path: an exact unit, else the deepest unit
 /// whose directory contains it. Returns `(unit, remainder)` — the remainder
 /// is the path inside the unit (`None` for the unit itself).
@@ -940,6 +947,17 @@ mod tests {
         assert_eq!(normalize_rel("C:/projects/quantsuite/modules/memory", root), "modules/memory");
         assert_eq!(normalize_rel("C:\\Projects\\QuantSuite", root), ".");
         assert_eq!(normalize_rel("C:\\Projects\\QuantSuiteX\\a", root), "C:/Projects/QuantSuiteX/a");
+    }
+
+    #[test]
+    fn described_paths_stay_inside_the_workspace() {
+        let root = Path::new("C:\\Projects\\QuantSuite");
+        for ok in ["", ".", "modules/memory", "C:\\Projects\\QuantSuite\\modules\\memory\\crate\\src\\lib.rs", "/README.md", ".github/workflows"] {
+            assert!(inside_workspace(&normalize_rel(ok, root)), "{ok:?}");
+        }
+        for bad in ["..", "../secrets", "modules/../../x", "C:\\Projects\\QuantSuiteX\\a", "C:/Windows/win.ini", "D:notes.txt", "a.rs:stream", "./../x", "modules/./memory"] {
+            assert!(!inside_workspace(&normalize_rel(bad, root)), "{bad:?}");
+        }
     }
 
     #[test]

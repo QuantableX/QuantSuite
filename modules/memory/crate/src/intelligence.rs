@@ -521,6 +521,9 @@ fn write_quality(
         return Err("Memory changed. Reload before reviewing it.".into());
     }
     let (yaml, body) = vault::split_frontmatter(&text);
+    if unparsed_frontmatter(yaml).is_some() {
+        return Err(UNPARSED_FRONTMATTER.into());
+    }
     let mut fm = frontmatter_for_write(
         yaml.and_then(vault::parse_frontmatter),
         &meta.id,

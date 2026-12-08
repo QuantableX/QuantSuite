@@ -3066,6 +3066,10 @@
           "scope": {
             "type": "string",
             "description": "Prefer this scope when titles collide: 'general' or a workspace name/path."
+          },
+          "revision": {
+            "type": "string",
+            "description": "Optional: the revision from read. The update is refused when the memory changed since, instead of overwriting that change."
           }
         },
         "required": [
