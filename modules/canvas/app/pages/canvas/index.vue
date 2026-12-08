@@ -41,8 +41,11 @@ async function revealFromDock(target: { path: string; line: number }) {
  * side only decides where it lands, which is what lets QuantCanvas,
  * QuantConsole and QuantCode share one explorer (docs/PLAN-QUANTSPACE.md).
  */
-function openFromExplorer(file: { path: string; content: string; kind: 'text' | 'image' }) {
-  appStore.openTab(file.path, file.content)
+function openFromExplorer(file: { path: string; content: string; kind: 'text' | 'image'; error?: string }) {
+  // Unreadable: read-only, showing why — the explorer's note must never
+  // become text a save writes over the real file.
+  if (file.error) appStore.openTab(file.path, `Could not read ${file.path}: ${file.error}\n`, { readOnly: true })
+  else appStore.openTab(file.path, file.content)
   if (!appStore.editorVisible) appStore.toggleEditor()
 }
 
@@ -160,6 +163,7 @@ function resetWidth(side: 'left' | 'right') {
             @select="workspacesStore.setExplorerSelection"
             @open="openFromExplorer"
             @deleted="appStore.notifyFileDeleted"
+            @renamed="(move: { from: string; to: string }) => appStore.notifyFileRenamed(move.from, move.to)"
           />
           <!-- Left resize handle -->
           <div

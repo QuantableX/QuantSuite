@@ -31,7 +31,7 @@
     "check:distribution": "node scripts/check-distribution.mjs",
     "test:distribution": "node --test scripts/test-distribution.mjs",
     "test:systems": "node --test scripts/test-systems-queue.mjs scripts/test-systems-groups.mjs",
-    "test:canvas": "node --test scripts/test-canvas-kanban.mjs scripts/test-canvas-edges.mjs scripts/test-canvas-browser.mjs scripts/test-canvas-artboard.mjs scripts/test-canvas-moodboard.mjs scripts/test-canvas-layout.mjs",
+    "test:canvas": "node --test scripts/test-canvas-kanban.mjs scripts/test-canvas-edges.mjs scripts/test-canvas-browser.mjs scripts/test-canvas-artboard.mjs scripts/test-canvas-moodboard.mjs scripts/test-canvas-layout.mjs scripts/test-canvas-editor.mjs",
     "test:code": "node --test scripts/test-code-editor.mjs",
     "check:release": "node scripts/check-release.mjs",
     "test:release": "node --test scripts/test-release.mjs",
