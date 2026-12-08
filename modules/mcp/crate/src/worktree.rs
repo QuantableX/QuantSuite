@@ -976,8 +976,15 @@ pub fn uncommitted(dir: &Path) -> Result<Vec<String>, String> {
     Ok(parse_porcelain(&text)
         .into_iter()
         .map(|f| f.path)
-        .filter(|p| !is_dir_link(&dir.join(p.trim_end_matches('/'))))
+        .filter(|p| !is_dir_link(&dir.join(p.trim_end_matches('/'))) && !is_build_output(p))
         .collect())
+}
+
+/// Files a build writes on its own: Tauri regenerates `gen/schemas/*.json` on every app build, so a user's test
+/// build of a worktree changes them. They are not work and do not stop a card's completion or approval.
+fn is_build_output(path: &str) -> bool {
+    let path = path.replace('\\', "/");
+    path.starts_with("gen/schemas/") || path.contains("/gen/schemas/")
 }
 
 /// Land the branch on its base with `--no-ff`. Uncommitted work in the
@@ -1076,6 +1083,19 @@ mod tests {
         assert_eq!(files[5].kind, "conflict");
         assert_eq!(parse_shortstat(" 3 files changed, 10 insertions(+), 2 deletions(-)"), (10, 2));
         assert_eq!(parse_shortstat(""), (0, 0));
+    }
+
+    #[test]
+    fn a_test_build_s_generated_schemas_are_not_uncommitted_work() {
+        let dir = std::env::temp_dir().join(format!("qs-wt-gen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("apps/src-tauri/gen/schemas")).unwrap();
+        init_repo(&dir).unwrap();
+        std::fs::write(dir.join("apps/src-tauri/gen/schemas/capabilities.json"), "{}").unwrap();
+        assert!(uncommitted(&dir).unwrap().is_empty());
+        std::fs::write(dir.join("notes.md"), "real work").unwrap();
+        assert_eq!(uncommitted(&dir).unwrap(), vec!["notes.md".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn init_repo(dir: &Path) -> Result<(), String> {
