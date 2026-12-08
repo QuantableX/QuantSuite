@@ -608,22 +608,28 @@ fn set_check(
         if !eligible_on(on, started, habit.days_mask, &spans) {
             return Err(format!("{day} is not a trackable day for this habit"));
         }
-        if checked {
-            conn.execute(
-                "INSERT OR IGNORE INTO checks (habit_id, on_day, created_at) VALUES (?1, ?2, ?3)",
-                params![id, day, now_iso()],
-            )
-            .map_err(|e| format!("Set check: {e}"))?;
-        } else {
-            conn.execute(
-                "DELETE FROM checks WHERE habit_id = ?1 AND on_day = ?2",
-                params![id, day],
-            )
-            .map_err(|e| format!("Clear check: {e}"))?;
-        }
+        write_check(&conn, &id, on, checked)?;
     }
-    emit(&app, "habit:changed", json!({ "id": id, "day": day }));
+    emit(&app, "habit:changed", json!({ "id": id, "day": day_key(on) }));
     Ok(true)
+}
+
+/// Store or clear one check under the padded day key. The parser also takes
+/// "2026-9-1"; stored like that it missed `year_checks`' range and sat beside
+/// a "2026-09-01" row for the same day.
+fn write_check(conn: &Connection, id: &str, on: NaiveDate, checked: bool) -> Result<(), String> {
+    let key = day_key(on);
+    if checked {
+        conn.execute(
+            "INSERT OR IGNORE INTO checks (habit_id, on_day, created_at) VALUES (?1, ?2, ?3)",
+            params![id, key, now_iso()],
+        )
+        .map_err(|e| format!("Set check: {e}"))?;
+    } else {
+        conn.execute("DELETE FROM checks WHERE habit_id = ?1 AND on_day = ?2", params![id, key])
+            .map_err(|e| format!("Clear check: {e}"))?;
+    }
+    Ok(())
 }
 
 /// Every check in one year, across all habits — the year page's one data load.
@@ -921,5 +927,28 @@ mod tests {
         );
         assert_eq!(eligible, 2);
         assert_eq!(checked, 1);
+    }
+
+    #[test]
+    fn a_check_given_without_zero_padding_is_stored_under_the_padded_day() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO habits (id, name, started_on, days_mask, sort_index, created_at, updated_at)
+             VALUES ('h', 'Read', '2026-01-01', ?1, 0, 'x', 'x')",
+            params![ALL_DAYS],
+        )
+        .unwrap();
+        let days = |conn: &Connection| -> Vec<String> {
+            let mut stmt = conn.prepare("SELECT on_day FROM checks ORDER BY on_day").unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<Result<_, _>>().unwrap()
+        };
+
+        write_check(&conn, "h", parse_day("2026-9-1").unwrap(), true).unwrap();
+        write_check(&conn, "h", parse_day("2026-09-01").unwrap(), true).unwrap();
+        assert_eq!(days(&conn), vec!["2026-09-01"], "one padded row, inside year_checks' text range");
+        write_check(&conn, "h", parse_day("2026-9-1").unwrap(), false).unwrap();
+        assert!(days(&conn).is_empty());
     }
 }
