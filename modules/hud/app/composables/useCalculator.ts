@@ -16,6 +16,8 @@ export interface CalculatorResults {
   netLoss: number
   rrRatio: number
   breakeven: number
+  /** Why the numbers cannot be traded as shown (margin, liquidation). */
+  warnings: string[]
 }
 
 export interface LevelInputs {
@@ -92,6 +94,24 @@ export function useCalculator() {
     const netLoss = posSize1x * riskPerUnit
     const rrRatio = netLoss > 0 ? netProfit / netLoss : 0
 
+    const warnings: string[] = []
+    // The margin is what the position ties up: more than the capital cannot be opened.
+    if (posSizeLev > inputs.capital) {
+      warnings.push(`Margin ${posSizeLev.toFixed(2)}$ is more than the capital ${inputs.capital.toFixed(2)}$`)
+    }
+    // The margin is gone after about 1/leverage of adverse move (sooner with the
+    // maintenance margin): a stop past that price is never reached.
+    if (inputs.leverage > 0) {
+      const liquidation = isLong.value
+        ? entryPrice * (1 - 1 / inputs.leverage)
+        : entryPrice * (1 + 1 / inputs.leverage)
+      if (isLong.value ? slPrice <= liquidation : slPrice >= liquidation) {
+        warnings.push(
+          `SL is beyond the liquidation price (about ${Number(liquidation.toPrecision(6))}) at ${inputs.leverage}x — the position is liquidated first`
+        )
+      }
+    }
+
     results.value = {
       posSize1x,
       posSizeLev,
@@ -99,7 +119,8 @@ export function useCalculator() {
       netProfit,
       netLoss,
       rrRatio,
-      breakeven
+      breakeven,
+      warnings
     }
 
     return results.value

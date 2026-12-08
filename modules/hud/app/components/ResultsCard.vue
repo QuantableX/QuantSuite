@@ -18,6 +18,7 @@
     </div>
 
     <div v-if="error" class="error-msg">{{ error }}</div>
+    <div v-for="warning in results?.warnings ?? []" :key="warning" class="error-msg">{{ warning }}</div>
 
     <div class="result-row">
       <span class="result-label">1x Pos Size</span>
