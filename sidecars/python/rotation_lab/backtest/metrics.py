@@ -125,6 +125,12 @@ def compute_metrics(
 
     annualisation = math.sqrt(max(periods_per_year, 1.0))
     equity = equity.dropna()
+    if equity.size >= 2 and float(equity.iloc[0]) != 1.0:
+        # The money started at 1.0 before bar 0 (Net Return counts from there). A run that already moved on bar 0
+        # (a Single Asset entry, its fee) starts from 1.0 one bar earlier, so CAGR, drawdown and Sharpe see that
+        # bar too. Curves that start at 1.0 are unchanged.
+        step = equity.index[1] - equity.index[0]
+        equity = pd.concat([pd.Series([1.0], index=[equity.index[0] - step]), equity])
     if equity.size < 2:
         # Even with too few bars we can still report the final equity
         # value if there is one (matches Pine's behaviour of showing

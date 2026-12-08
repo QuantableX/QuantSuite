@@ -106,6 +106,21 @@ pub fn read(conn: &Connection, file: &str, version: i64) -> rusqlite::Result<Opt
 }
 
 /// Append the next version of a script.
+/// A file's content on disk that differs from its last recorded version (changed outside QuantScript: an agent,
+/// git, another editor) becomes a version of its own, so a save over it never loses it. Nothing recorded yet, or
+/// the same content: nothing to keep.
+pub fn keep_external(conn: &Connection, file: &str, on_disk: &str) -> rusqlite::Result<Option<VersionMeta>> {
+    if on_disk.is_empty() {
+        return Ok(None);
+    }
+    match latest(conn, file)? {
+        Some(last) if last.sha256 != sha256_hex(on_disk.as_bytes()) => {
+            record(conn, file, on_disk, "Changed outside QuantScript (kept before a save)", "external", false).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
 pub fn record(
     conn: &Connection,
     file: &str,
@@ -182,6 +197,20 @@ mod tests {
         let c = Connection::open_in_memory().unwrap();
         init_schema(&c).unwrap();
         c
+    }
+
+    #[test]
+    fn an_outside_change_is_kept_before_a_save_replaces_it() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+        record(&conn, "a.py", "v1", "first", "user", true).unwrap();
+        // Same content on disk: nothing to keep.
+        assert!(keep_external(&conn, "a.py", "v1").unwrap().is_none());
+        // An agent changed the file: it becomes version 2, author external.
+        let kept = keep_external(&conn, "a.py", "v1 + agent edit").unwrap().unwrap();
+        assert_eq!((kept.version, kept.author.as_str()), (2, "external"));
+        // No history yet (the baseline is recorded when the file is opened): nothing to compare with.
+        assert!(keep_external(&conn, "new.py", "anything").unwrap().is_none());
     }
 
     #[test]
