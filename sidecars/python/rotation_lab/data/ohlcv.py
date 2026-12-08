@@ -75,6 +75,12 @@ _HISTORY_FLOOR_KEY = "ohlcv_first_v2:{key}"
 _ABSENT_KEY = "ohlcv_absent_v1:{key}"
 _ABSENT_DAYS = 30
 _ABSENT_MIN_AGE = 7
+# Intraday (1h/4h/12h) counterparts. The earliest bar an exchange reported for a coin and timeframe when asked from
+# before it (a coin listed mid-window has nothing earlier, ever), and the span the exchanges were last asked for
+# without an error, JSON [first, last, asked_on]: holes inside it older than _ABSENT_MIN_AGE days (an outage, a
+# maintenance hour) are not asked again for _ABSENT_DAYS days. Without them every 1h run fetched such coins whole.
+_INTRADAY_FLOOR_KEY = "ohlcv_intraday_first_v1:{key}:{tf}"
+_INTRADAY_ASKED_KEY = "ohlcv_intraday_asked_v1:{key}:{tf}"
 _DAY_MS = 24 * 60 * 60 * 1000
 
 # The finer candles behind the coin-vs-coin candle (smithery.ratio): the days one venue pair has already
@@ -720,34 +726,92 @@ class OhlcvFetcher:
             return OhlcvSeries(coin_ref=ref, frame=_bars_to_frame([]))
         self.cache.ensure_confirmed_ohlcv(key, tf)
         lo, hi = self.cache.intraday_coverage(key, tf)
-        # Fetch when the cache doesn't already span the requested window.
+        # Fetch when the cache doesn't already span the requested window. A coin listed after the window's start
+        # spans it from its first bar on, once an exchange has said so.
+        floor = self._intraday_floor(key, tf)
+        want_lo = max(start_dt, floor) if floor else start_dt
         needs_fetch = (
             lo is None
             or hi is None
-            or lo > start_dt
+            or lo > want_lo
             or hi < end_dt
         )
         if not needs_fetch:
             # Spanning is not the same as covering: fetching Jan-Feb and
             # then May-Jun leaves coverage Jan-Jun with a hole in the
             # middle that MIN/MAX cannot see. Count the bars in the part
-            # of the window the cache claims, and refetch if any are gone.
+            # of the window the cache claims, and refetch if any are gone,
+            # unless the exchanges were already asked for them lately
+            # (their own holes); the recent days are always asked again.
             inner_lo = max(lo, start_dt)
             inner_hi = min(hi, end_dt)
-            expected = int((inner_hi - inner_lo).total_seconds() * 1000 // bar_ms) + 1
-            cached_bars = self.cache.intraday_bar_count(key, tf, inner_lo, inner_hi)
-            needs_fetch = cached_bars < expected
+            needs_fetch = self._missing_bars(key, tf, inner_lo, inner_hi, bar_ms)
+            if needs_fetch:
+                recent = (utc_now().replace(tzinfo=None) - dt.timedelta(days=_ABSENT_MIN_AGE)).replace(minute=0, second=0, microsecond=0)
+                if recent > inner_lo and self._intraday_asked(key, tf, inner_lo, min(recent, inner_hi)):
+                    needs_fetch = recent <= inner_hi and self._missing_bars(key, tf, recent, inner_hi, bar_ms)
         if needs_fetch:
+            errors = self._fetch_errors
             try:
                 bars = self._fetch_ccxt_intraday(ref, start, end, tf)
             except Exception as exc:  # noqa: BLE001
-                log.info("CCXT intraday fetch failed for %s (%s): %s", ref.symbol, tf, exc)
+                log.warning("CCXT intraday fetch failed for %s (%s): %s", ref.symbol, tf, exc)
+                self._fetch_errors += 1
                 bars = []
             if bars:
                 self.cache.upsert_ohlcv_intraday(bars)
+            if self._fetch_errors == errors and not self._markets_failed:
+                if bars:
+                    self._note_intraday_floor(key, tf, start_dt, min(b.ts for b in bars))
+                self._note_intraday_asked(key, tf, start_dt, end_dt)
 
         cached = self.cache.get_ohlcv_intraday_range(key, tf, start_dt, end_dt)
         return OhlcvSeries(coin_ref=ref, frame=_bars_to_frame(cached))
+
+    def _missing_bars(self, key: str, tf: str, lo: dt.datetime, hi: dt.datetime, bar_ms: int) -> bool:
+        """Whether the cache lacks any bar from ``lo`` to ``hi``."""
+        if hi < lo:
+            return False
+        expected = int((hi - lo).total_seconds() * 1000 // bar_ms) + 1
+        return self.cache.intraday_bar_count(key, tf, lo, hi) < expected
+
+    def _intraday_floor(self, key: str, tf: str) -> dt.datetime | None:
+        raw = self.cache.get_meta(_INTRADAY_FLOOR_KEY.format(key=key, tf=tf))
+        try:
+            return dt.datetime.fromisoformat(raw) if raw else None
+        except ValueError:
+            return None
+
+    def _note_intraday_floor(self, key: str, tf: str, asked_from: dt.datetime, first: dt.datetime) -> None:
+        """An exchange asked from ``asked_from`` had nothing before ``first`` (exchange candles only)."""
+        if first <= asked_from:
+            return
+        known = self._intraday_floor(key, tf)
+        if known is None or first < known:
+            self.cache.set_meta(_INTRADAY_FLOOR_KEY.format(key=key, tf=tf), first.isoformat())
+
+    def _intraday_asked(self, key: str, tf: str, lo: dt.datetime, hi: dt.datetime) -> bool:
+        """Whether ``lo``..``hi`` lies in a span the exchanges were asked for without an error lately."""
+        try:
+            first, last, on = json.loads(self.cache.get_meta(_INTRADAY_ASKED_KEY.format(key=key, tf=tf)) or "null")
+            fresh = dt.date.fromisoformat(on) >= utc_now().date() - dt.timedelta(days=_ABSENT_DAYS)
+            return fresh and dt.datetime.fromisoformat(first) <= lo and dt.datetime.fromisoformat(last) >= hi
+        except (TypeError, ValueError):
+            return False
+
+    def _note_intraday_asked(self, key: str, tf: str, lo: dt.datetime, hi: dt.datetime) -> None:
+        """Note ``lo``..``hi`` as asked today, joined with an overlapping fresh span (which keeps its older date)."""
+        meta_key = _INTRADAY_ASKED_KEY.format(key=key, tf=tf)
+        today = utc_now().date()
+        on = today
+        try:
+            first, last, prev_on = json.loads(self.cache.get_meta(meta_key) or "null")
+            first, last, prev_on = dt.datetime.fromisoformat(first), dt.datetime.fromisoformat(last), dt.date.fromisoformat(prev_on)
+            if prev_on >= today - dt.timedelta(days=_ABSENT_DAYS) and first <= hi and last >= lo:
+                lo, hi, on = min(lo, first), max(hi, last), prev_on
+        except (TypeError, ValueError):
+            pass
+        self.cache.set_meta(meta_key, json.dumps([lo.isoformat(), hi.isoformat(), on.isoformat()]))
 
     def _fetch_ccxt_intraday(
         self,
@@ -819,6 +883,8 @@ class OhlcvFetcher:
                 batch = ex.fetch_ohlcv(pair, timeframe=tf, since=cursor, limit=1000)
             except Exception as exc:  # noqa: BLE001
                 log.info("CCXT fetch_ohlcv error %s @ %s: %s", pair, cursor, exc)
+                # Counted: a history cut short by an error is never taken for the exchange's whole (no memo).
+                self._fetch_errors += 1
                 if strict:
                     raise RuntimeError(f"Could not fetch complete {tf} history for {pair} on {name}: {exc}") from exc
                 break
