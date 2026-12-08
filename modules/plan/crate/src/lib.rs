@@ -256,7 +256,7 @@ fn zone(name: &str) -> Tz {
 ///   * **Nonexistent** (the hour skipped in spring; 02:30 simply has no
 ///     instant) — step forward an hour rather than dropping the occurrence.
 ///     A weekly 02:30 meeting must not silently miss one week a year.
-fn local_to_utc(date: NaiveDate, time: NaiveTime, tz: Tz) -> DateTime<Utc> {
+fn local_to_utc<Z: TimeZone>(date: NaiveDate, time: NaiveTime, tz: Z) -> DateTime<Utc> {
     let naive = date.and_time(time);
     match tz.from_local_datetime(&naive) {
         chrono::LocalResult::Single(dt) => dt.with_timezone(&Utc),
@@ -661,6 +661,20 @@ fn update_event(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<Event, String> {
+    {
+        let arc = db(&state);
+        let conn = arc.lock().map_err(|e| format!("Lock db: {e}"))?;
+        apply_event_patch(&conn, &id, patch)?;
+    }
+    forget_rule(&state, &id)?;
+    emit(&app, "plan:events-changed", json!({ "id": id.clone() }));
+    get_event(id, state)
+}
+
+/// The writes behind `update_event`: only the fields the patch carries. An
+/// "All events" edit of a title sends the title alone, so the series keeps
+/// its start and its exceptions.
+fn apply_event_patch(conn: &Connection, id: &str, patch: EventPatch) -> Result<(), String> {
     let rule = match &patch.rrule {
         Some(Some(raw)) => Some(recur::parse(raw)?),
         _ => None,
@@ -668,58 +682,51 @@ fn update_event(
     // A patched rule rewrites rrule_until with it — to NULL when the rule goes
     // or has no UNTIL — so the prefilter never keeps an end the rule lost.
     let rrule_until = patch.rrule.as_ref().map(|_| rule.as_ref().and_then(until_text));
-    {
-        let arc = db(&state);
-        let conn = arc.lock().map_err(|e| format!("Lock db: {e}"))?;
-        let now = now_iso();
+    let now = now_iso();
 
-        // Read before the macro below consumes the fields.
-        let series_moved =
-            patch.starts_at.is_some() || patch.rrule.is_some() || patch.starts_on.is_some();
+    // Read before the macro below consumes the fields.
+    let series_moved = patch.starts_at.is_some() || patch.rrule.is_some() || patch.starts_on.is_some();
 
-        macro_rules! set {
-            ($field:expr, $sql:literal) => {
-                if let Some(value) = $field {
-                    conn.execute(
-                        concat!("UPDATE events SET ", $sql, " = ?1, updated_at = ?2 WHERE id = ?3"),
-                        params![value, now, id],
-                    )
-                    .map_err(|e| format!(concat!("Update ", $sql, ": {}"), e))?;
-                }
-            };
-        }
-
-        set!(patch.calendar_id, "calendar_id");
-        set!(patch.title, "title");
-        set!(patch.description, "description");
-        set!(patch.location, "location");
-        set!(patch.starts_at, "starts_at");
-        set!(patch.ends_at, "ends_at");
-        set!(patch.starts_on, "starts_on");
-        set!(patch.ends_on, "ends_on");
-        set!(patch.tz, "tz");
-        set!(patch.rrule, "rrule");
-        set!(rrule_until, "rrule_until");
-        set!(patch.color, "color");
-        if let Some(all_day) = patch.is_all_day {
-            conn.execute(
-                "UPDATE events SET is_all_day = ?1, updated_at = ?2 WHERE id = ?3",
-                params![all_day as i64, now, id],
-            )
-            .map_err(|e| format!("Update is_all_day: {e}"))?;
-        }
-
-        // Editing the series itself invalidates per-instance overrides: they
-        // are keyed by an original start that may no longer be produced, and a
-        // stale one would resurrect a cancelled instance at a random date.
-        if series_moved {
-            conn.execute("DELETE FROM event_overrides WHERE event_id = ?1", params![id])
-                .map_err(|e| format!("Clear overrides: {e}"))?;
-        }
+    macro_rules! set {
+        ($field:expr, $sql:literal) => {
+            if let Some(value) = $field {
+                conn.execute(
+                    concat!("UPDATE events SET ", $sql, " = ?1, updated_at = ?2 WHERE id = ?3"),
+                    params![value, now, id],
+                )
+                .map_err(|e| format!(concat!("Update ", $sql, ": {}"), e))?;
+            }
+        };
     }
-    forget_rule(&state, &id)?;
-    emit(&app, "plan:events-changed", json!({ "id": id.clone() }));
-    get_event(id, state)
+
+    set!(patch.calendar_id, "calendar_id");
+    set!(patch.title, "title");
+    set!(patch.description, "description");
+    set!(patch.location, "location");
+    set!(patch.starts_at, "starts_at");
+    set!(patch.ends_at, "ends_at");
+    set!(patch.starts_on, "starts_on");
+    set!(patch.ends_on, "ends_on");
+    set!(patch.tz, "tz");
+    set!(patch.rrule, "rrule");
+    set!(rrule_until, "rrule_until");
+    set!(patch.color, "color");
+    if let Some(all_day) = patch.is_all_day {
+        conn.execute(
+            "UPDATE events SET is_all_day = ?1, updated_at = ?2 WHERE id = ?3",
+            params![all_day as i64, now, id],
+        )
+        .map_err(|e| format!("Update is_all_day: {e}"))?;
+    }
+
+    // Editing the series itself invalidates per-instance overrides: they
+    // are keyed by an original start that may no longer be produced, and a
+    // stale one would resurrect a cancelled instance at a random date.
+    if series_moved {
+        conn.execute("DELETE FROM event_overrides WHERE event_id = ?1", params![id])
+            .map_err(|e| format!("Clear overrides: {e}"))?;
+    }
+    Ok(())
 }
 
 #[tauri::command(async)]
@@ -814,8 +821,10 @@ fn expand_event(
         // ends_on is INCLUSIVE, so a one-day event has span 0.
         let span = (end_date - start_date).num_days().max(0);
 
+        // An instance that starts `span` days before the window still runs
+        // into it, so the expansion reaches back that far.
         let dates = match rule {
-            Some(rule) => recur::expand_dates(start_date, rule, win_from, win_to),
+            Some(rule) => recur::expand_dates(start_date, rule, win_from - Duration::days(span), win_to),
             None => {
                 if end_date >= win_from && start_date <= win_to {
                     vec![start_date]
@@ -870,8 +879,12 @@ fn expand_event(
     let start_local = start_utc.with_timezone(&tz);
     let time_of_day = start_local.time();
 
+    // A long instance can start days before the window and still run into
+    // it: reach back by its length (one more day for a DST shift), and let the
+    // overlap test below make the exact cut.
+    let reach = Duration::days(duration.num_days().max(0) + 1);
     let dates = match rule {
-        Some(rule) => recur::expand_dates(start_local.date_naive(), rule, win_from, win_to),
+        Some(rule) => recur::expand_dates(start_local.date_naive(), rule, win_from - reach, win_to),
         None => vec![start_local.date_naive()],
     };
 
@@ -938,7 +951,8 @@ const WINDOW_MARGIN_DAYS: i64 = 3;
 /// The events a window can draw an occurrence from, in one statement, instead
 /// of the whole table on every navigation. A single event has to overlap the
 /// widened window; a series has to start before its end and — when the rule
-/// carries `UNTIL`, kept in `rrule_until` — not end before its start. A
+/// carries `UNTIL`, kept in `rrule_until` — not end, its last instance's
+/// length included, before its start. A
 /// `COUNT`-bounded series has no stored end and stays in; `expand_event` walks
 /// it a handful of steps and stops.
 fn select_events(
@@ -955,7 +969,10 @@ fn select_events(
                 (e.rrule IS NULL AND (
                      (e.is_all_day = 0 AND e.starts_at < ?2 AND COALESCE(e.ends_at, e.starts_at) > ?1)
                   OR (e.is_all_day = 1 AND e.starts_on <= ?4 AND COALESCE(e.ends_on, e.starts_on) >= ?3)))
-             OR (e.rrule IS NOT NULL AND (e.rrule_until IS NULL OR e.rrule_until >= ?3) AND (
+             OR (e.rrule IS NOT NULL AND (e.rrule_until IS NULL OR e.rrule_until >= ?3
+                     OR date(e.rrule_until, '+' || CAST(1 + COALESCE(
+                            julianday(e.ends_on) - julianday(e.starts_on),
+                            julianday(e.ends_at) - julianday(e.starts_at), 0) AS INTEGER) || ' days') >= ?3) AND (
                      (e.is_all_day = 0 AND e.starts_at < ?2)
                   OR (e.is_all_day = 1 AND e.starts_on <= ?4))))",
         if visible_only { "c.is_visible = 1 AND " } else { "" }
@@ -1075,51 +1092,77 @@ fn override_occurrence(
 /// End the series the day before `occurrence_start` — 'this and all following'.
 /// The caller creates the new series for the changed instances; splitting the
 /// old one is the half that has to happen under the same lock.
+///
+/// Returns the rule the new series continues with when the old one counted its
+/// instances (`COUNT`): what is left of the count, so a series of 10 split at
+/// its 6th stays 10 rather than becoming 5 + 10. `None` for any other rule.
 #[tauri::command(async)]
 fn truncate_series(
     event_id: String,
     occurrence_start: String,
     state: State<'_, AppState>,
     app: AppHandle,
-) -> Result<bool, String> {
-    {
+) -> Result<Option<String>, String> {
+    let tail = {
         let arc = db(&state);
         let conn = arc.lock().map_err(|e| format!("Lock db: {e}"))?;
-        let (rrule, tz): (Option<String>, String) = conn
-            .query_row("SELECT rrule, tz FROM events WHERE id = ?1", params![event_id], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .map_err(|e| format!("Read series: {e}"))?;
-        let Some(raw) = rrule else {
-            return Err("That event is not a series".into());
-        };
-
-        let cutoff = if occurrence_start.len() == 10 {
-            parse_date(&occurrence_start)?
-        } else {
-            parse_utc(&occurrence_start)?.with_timezone(&zone(&tz)).date_naive()
-        } - Duration::days(1);
-
-        let mut rule = recur::parse(&raw)?;
-        rule.until = Some(cutoff);
-        // COUNT and UNTIL are mutually exclusive in RFC 5545, and a surviving
-        // COUNT would keep producing occurrences past the cut.
-        rule.count = None;
-
-        conn.execute(
-            "UPDATE events SET rrule = ?1, rrule_until = ?2, updated_at = ?3 WHERE id = ?4",
-            params![recur::to_string(&rule), until_text(&rule), now_iso(), event_id],
-        )
-        .map_err(|e| format!("Truncate series: {e}"))?;
-        conn.execute(
-            "DELETE FROM event_overrides WHERE event_id = ?1 AND occurrence_start >= ?2",
-            params![event_id, occurrence_start],
-        )
-        .map_err(|e| format!("Drop trailing overrides: {e}"))?;
-    }
+        truncate_in(&conn, &event_id, &occurrence_start)?
+    };
     forget_rule(&state, &event_id)?;
     emit(&app, "plan:events-changed", json!({ "id": event_id }));
-    Ok(true)
+    Ok(tail)
+}
+
+/// The writes behind `truncate_series`, and the tail rule it returns.
+fn truncate_in(conn: &Connection, event_id: &str, occurrence_start: &str) -> Result<Option<String>, String> {
+    let (rrule, tz, starts_at, starts_on): (Option<String>, String, Option<String>, Option<String>) = conn
+        .query_row("SELECT rrule, tz, starts_at, starts_on FROM events WHERE id = ?1", params![event_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .map_err(|e| format!("Read series: {e}"))?;
+    let Some(raw) = rrule else {
+        return Err("That event is not a series".into());
+    };
+    let tz = zone(&tz);
+
+    let cutoff = if occurrence_start.len() == 10 {
+        parse_date(occurrence_start)?
+    } else {
+        parse_utc(occurrence_start)?.with_timezone(&tz).date_naive()
+    } - Duration::days(1);
+
+    let original = recur::parse(&raw)?;
+    let tail = match original.count {
+        Some(count) => {
+            let first = match (&starts_on, &starts_at) {
+                (Some(on), _) => parse_date(on)?,
+                (None, Some(at)) => parse_utc(at)?.with_timezone(&tz).date_naive(),
+                (None, None) => return Err("That series has no start".into()),
+            };
+            let before = recur::expand_dates(first, &original, first, cutoff).len() as u32;
+            let left = recur::Rule { count: Some(count.saturating_sub(before).max(1)), ..original.clone() };
+            Some(recur::to_string(&left))
+        }
+        None => None,
+    };
+
+    let mut rule = original;
+    rule.until = Some(cutoff);
+    // COUNT and UNTIL are mutually exclusive in RFC 5545, and a surviving
+    // COUNT would keep producing occurrences past the cut.
+    rule.count = None;
+
+    conn.execute(
+        "UPDATE events SET rrule = ?1, rrule_until = ?2, updated_at = ?3 WHERE id = ?4",
+        params![recur::to_string(&rule), until_text(&rule), now_iso(), event_id],
+    )
+    .map_err(|e| format!("Truncate series: {e}"))?;
+    conn.execute(
+        "DELETE FROM event_overrides WHERE event_id = ?1 AND occurrence_start >= ?2",
+        params![event_id, occurrence_start],
+    )
+    .map_err(|e| format!("Drop trailing overrides: {e}"))?;
+    Ok(tail)
 }
 
 // ─── Free slots ───────────────────────────────────────────────────────────
@@ -1140,9 +1183,12 @@ fn find_free_slots(
         let guard = state.app_settings.lock().map_err(|e| format!("Lock settings: {e}"))?;
         guard.timezone.clone()
     };
-    let tz = if tz_name == "local" { chrono_tz::UTC } else { zone(&tz_name) };
+    let from_utc = parse_utc(&from)?;
+    let to_utc = parse_utc(&to)?;
+    let hours = working_hours(day_start_hour, day_end_hour)?;
+    let want = Duration::minutes(duration_minutes.max(1));
 
-    let busy: Vec<(DateTime<Utc>, DateTime<Utc>)> = list_occurrences(from.clone(), to.clone(), None, state)?
+    let busy: Vec<(DateTime<Utc>, DateTime<Utc>)> = list_occurrences(from, to, None, state)?
         .into_iter()
         .filter(|o| !o.is_all_day)
         .filter_map(|o| {
@@ -1152,6 +1198,48 @@ fn find_free_slots(
         })
         .collect();
 
+    // "local" is the zone of this machine — the one the views draw in — not
+    // UTC, or "9 to 18" would be 10 to 19 in Berlin.
+    Ok(if tz_name == "local" {
+        free_slots(busy, from_utc, to_utc, want, hours, chrono::Local)
+    } else {
+        free_slots(busy, from_utc, to_utc, want, hours, zone(&tz_name))
+    })
+}
+
+/// The working day as (start hour, end hour), 9 to 18 by default. The end may
+/// be 24 — the end of the day — and has to come after the start.
+fn working_hours(day_start_hour: Option<u32>, day_end_hour: Option<u32>) -> Result<(u32, u32), String> {
+    let start = day_start_hour.unwrap_or(9);
+    let end = day_end_hour.unwrap_or(18);
+    if start > 23 || end > 24 {
+        return Err(format!("Working hours run from 0 to 24, not {start} to {end}"));
+    }
+    if start >= end {
+        return Err(format!("The working day has to end after it starts ({start} to {end})"));
+    }
+    Ok((start, end))
+}
+
+/// The local wall-clock hour `hour` (0–24) of `day` as a UTC instant; 24 is
+/// midnight at the end of the day.
+fn hour_on<Z: TimeZone + Copy>(day: NaiveDate, hour: u32, tz: Z) -> DateTime<Utc> {
+    match NaiveTime::from_hms_opt(hour, 0, 0) {
+        Some(time) => local_to_utc(day, time, tz),
+        None => local_to_utc(day + Duration::days(1), NaiveTime::MIN, tz),
+    }
+}
+
+/// The gaps of at least `want` between the busy blocks, inside the working
+/// hours of every local day from `from` to `to`.
+fn free_slots<Z: TimeZone + Copy>(
+    busy: Vec<(DateTime<Utc>, DateTime<Utc>)>,
+    from_utc: DateTime<Utc>,
+    to_utc: DateTime<Utc>,
+    want: Duration,
+    (day_start, day_end): (u32, u32),
+    tz: Z,
+) -> Vec<FreeSlot> {
     // Merge overlapping busy blocks, or a gap between two meetings that
     // overlap each other would look free.
     let mut merged: Vec<(DateTime<Utc>, DateTime<Utc>)> = Vec::new();
@@ -1164,19 +1252,13 @@ fn find_free_slots(
         }
     }
 
-    let day_start = day_start_hour.unwrap_or(9);
-    let day_end = day_end_hour.unwrap_or(18);
-    let want = Duration::minutes(duration_minutes.max(1));
-    let from_utc = parse_utc(&from)?;
-    let to_utc = parse_utc(&to)?;
-
     let mut slots = Vec::new();
     let mut day = from_utc.with_timezone(&tz).date_naive();
     let last_day = to_utc.with_timezone(&tz).date_naive();
 
     while day <= last_day {
-        let open = local_to_utc(day, NaiveTime::from_hms_opt(day_start, 0, 0).unwrap(), tz).max(from_utc);
-        let close = local_to_utc(day, NaiveTime::from_hms_opt(day_end, 0, 0).unwrap(), tz).min(to_utc);
+        let open = hour_on(day, day_start, tz).max(from_utc);
+        let close = hour_on(day, day_end, tz).min(to_utc);
         let mut cursor = open;
         for (start, end) in &merged {
             if *end <= cursor || *start >= close {
@@ -1192,7 +1274,7 @@ fn find_free_slots(
         }
         day += Duration::days(1);
     }
-    Ok(slots)
+    slots
 }
 
 // ─── Reminders ────────────────────────────────────────────────────────────
@@ -1700,5 +1782,197 @@ mod tests {
         let rows = select_events(&conn, utc("2025-06-02T00:00:00Z"), utc("2025-06-09T00:00:00Z"), true).unwrap();
         let ids: Vec<&str> = rows.iter().map(|(event, _)| event.id.as_str()).collect();
         assert_eq!(ids, vec!["open"], "the ended series is skipped by its UNTIL, the single one by its dates");
+    }
+
+    // ─── Review fixes 2026-12-08 ────────────────────────────────────────
+
+    fn all_day(starts_on: &str, ends_on: &str, rrule: Option<&str>) -> Event {
+        Event {
+            is_all_day: true,
+            starts_at: None,
+            ends_at: None,
+            starts_on: Some(starts_on.into()),
+            ends_on: Some(ends_on.into()),
+            ..timed("2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z", "UTC", rrule)
+        }
+    }
+
+    /// A weekly Friday-to-Monday event is on the Monday of the next week even
+    /// though it started three days before that week's window.
+    #[test]
+    fn a_recurring_multi_day_event_that_started_before_the_window_is_included() {
+        // 2026-06-05 is a Friday.
+        let event = all_day("2026-06-05", "2026-06-08", Some("FREQ=WEEKLY"));
+        let out = expand(&event, &[], utc("2026-06-15T00:00:00Z"), utc("2026-06-22T00:00:00Z"));
+        let starts: Vec<&str> = out.iter().filter_map(|o| o.starts_on.as_deref()).collect();
+        assert_eq!(starts, vec!["2026-06-12", "2026-06-19"], "the Friday before the week runs into its Monday");
+        assert_eq!(out[0].ends_on.as_deref(), Some("2026-06-15"));
+
+        // The same for a timed instance three days long.
+        let event = timed("2026-06-05T10:00:00+00:00", "2026-06-08T10:00:00+00:00", "UTC", Some("FREQ=WEEKLY"));
+        let out = expand(&event, &[], utc("2026-06-15T00:00:00Z"), utc("2026-06-16T00:00:00Z"));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].starts_at.as_deref(), Some("2026-06-12T10:00:00+00:00"));
+        // Short instances outside the window stay out.
+        let event = timed("2026-06-05T10:00:00+00:00", "2026-06-05T11:00:00+00:00", "UTC", Some("FREQ=DAILY"));
+        let out = expand(&event, &[], utc("2026-06-15T00:00:00Z"), utc("2026-06-16T00:00:00Z"));
+        assert_eq!(out.len(), 1);
+    }
+
+    /// A series whose UNTIL lies before the window can still have a last
+    /// instance long enough to reach into it; the prefilter must not drop it.
+    #[test]
+    fn the_prefilter_keeps_an_ended_series_whose_last_instance_runs_into_the_window() {
+        let (conn, calendars) = fresh_db();
+        let input = EventInput {
+            calendar_id: calendars[0].clone(),
+            title: "Trip".into(),
+            starts_on: Some("2026-01-01".into()),
+            ends_on: Some("2026-01-10".into()),
+            is_all_day: true,
+            rrule: Some("FREQ=MONTHLY;UNTIL=20260501".into()),
+            ..EventInput::default()
+        };
+        let rule = recur::parse(input.rrule.as_deref().unwrap()).unwrap();
+        insert_event(&conn, "trip", &input, until_text(&rule)).unwrap();
+        let rows = select_events(&conn, utc("2026-05-09T00:00:00Z"), utc("2026-05-11T00:00:00Z"), false).unwrap();
+        assert_eq!(rows.len(), 1);
+        let rules = Mutex::new(RuleCache::new());
+        let out = expand_events(&conn, &rules, &rows, utc("2026-05-09T00:00:00Z"), utc("2026-05-11T00:00:00Z")).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].starts_on.as_deref(), Some("2026-05-01"));
+    }
+
+    /// "This and following" on a COUNT series: the tail continues with what
+    /// was left, so 10 stays 10 instead of becoming 5 + 10.
+    #[test]
+    fn splitting_a_count_series_hands_the_tail_the_remaining_count() {
+        let (conn, calendars) = fresh_db();
+        let input = EventInput {
+            calendar_id: calendars[0].clone(),
+            title: "Course".into(),
+            starts_at: Some("2026-06-01T08:00:00+00:00".into()),
+            ends_at: Some("2026-06-01T09:00:00+00:00".into()),
+            tz: Some("UTC".into()),
+            rrule: Some("FREQ=DAILY;COUNT=10".into()),
+            ..EventInput::default()
+        };
+        insert_event(&conn, "course", &input, None).unwrap();
+        // Cut at the sixth instance, 2026-06-06.
+        let tail = truncate_in(&conn, "course", "2026-06-06T08:00:00+00:00").unwrap();
+        assert_eq!(tail.as_deref(), Some("FREQ=DAILY;COUNT=5"));
+        let (rrule, until): (String, String) = conn
+            .query_row("SELECT rrule, rrule_until FROM events WHERE id = 'course'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert!(!rrule.contains("COUNT"), "{rrule}");
+        assert_eq!(until, "2026-06-05");
+
+        // A rule without COUNT hands nothing back: the tail keeps the rule.
+        let open = EventInput { rrule: Some("FREQ=WEEKLY".into()), ..input };
+        insert_event(&conn, "open", &open, None).unwrap();
+        assert_eq!(truncate_in(&conn, "open", "2026-06-15T08:00:00+00:00").unwrap(), None);
+    }
+
+    /// "All events" sends only what changed: a new title keeps the series'
+    /// start and every exception; only a change of time moves the start.
+    #[test]
+    fn an_all_events_edit_keeps_the_series_start_and_exceptions_unless_the_time_changes() {
+        let (conn, calendars) = fresh_db();
+        let input = EventInput {
+            calendar_id: calendars[0].clone(),
+            title: "Standup".into(),
+            starts_at: Some("2026-01-05T08:00:00+00:00".into()),
+            ends_at: Some("2026-01-05T08:15:00+00:00".into()),
+            tz: Some("UTC".into()),
+            rrule: Some("FREQ=WEEKLY".into()),
+            ..EventInput::default()
+        };
+        insert_event(&conn, "standup", &input, None).unwrap();
+        conn.execute(
+            "INSERT INTO event_overrides (id, event_id, occurrence_start, kind, patch_json)
+             VALUES ('o1', 'standup', '2026-01-12T08:00:00+00:00', 'cancelled', '{}')",
+            [],
+        )
+        .unwrap();
+        let start = || -> String {
+            conn.query_row("SELECT starts_at FROM events WHERE id = 'standup'", [], |r| r.get(0)).unwrap()
+        };
+        let exceptions = || -> i64 {
+            conn.query_row("SELECT COUNT(*) FROM event_overrides WHERE event_id = 'standup'", [], |r| r.get(0)).unwrap()
+        };
+
+        let rename = EventPatch { title: Some("Daily".into()), location: Some(Some("Room 2".into())), ..EventPatch::default() };
+        apply_event_patch(&conn, "standup", rename).unwrap();
+        assert_eq!(start(), "2026-01-05T08:00:00+00:00");
+        assert_eq!(exceptions(), 1, "a rename must not drop the cancelled instance");
+
+        // A longer meeting: only the end changes, the start and exceptions stay.
+        let longer = EventPatch { ends_at: Some(Some("2026-01-05T08:30:00+00:00".into())), ..EventPatch::default() };
+        apply_event_patch(&conn, "standup", longer).unwrap();
+        assert_eq!(start(), "2026-01-05T08:00:00+00:00");
+        assert_eq!(exceptions(), 1);
+
+        // An hour later: the series start moves (by the editor's difference).
+        let later = EventPatch {
+            starts_at: Some(Some("2026-01-05T09:00:00+00:00".into())),
+            ends_at: Some(Some("2026-01-05T09:30:00+00:00".into())),
+            ..EventPatch::default()
+        };
+        apply_event_patch(&conn, "standup", later).unwrap();
+        assert_eq!(start(), "2026-01-05T09:00:00+00:00");
+    }
+
+    #[test]
+    fn free_slots_take_24_as_the_end_of_the_day_and_reject_impossible_hours() {
+        assert_eq!(working_hours(None, None), Ok((9, 18)));
+        assert_eq!(working_hours(Some(0), Some(24)), Ok((0, 24)));
+        assert!(working_hours(Some(9), Some(25)).is_err());
+        assert!(working_hours(Some(24), Some(24)).is_err());
+        assert!(working_hours(Some(18), Some(9)).is_err());
+
+        let busy = vec![(utc("2026-06-01T20:00:00Z"), utc("2026-06-01T21:00:00Z"))];
+        let slots = free_slots(
+            busy,
+            utc("2026-06-01T00:00:00Z"),
+            utc("2026-06-02T00:00:00Z"),
+            Duration::minutes(30),
+            (18, 24),
+            chrono_tz::UTC,
+        );
+        let got: Vec<(&str, &str)> = slots.iter().map(|s| (s.starts_at.as_str(), s.ends_at.as_str())).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("2026-06-01T18:00:00+00:00", "2026-06-01T20:00:00+00:00"),
+                ("2026-06-01T21:00:00+00:00", "2026-06-02T00:00:00+00:00"),
+            ]
+        );
+    }
+
+    /// Working hours are local hours: 9 to 18 in Berlin is 07:00Z to 16:00Z in
+    /// summer, not 9 to 18 UTC.
+    #[test]
+    fn free_slots_count_working_hours_in_the_zone() {
+        let slots = free_slots(
+            Vec::new(),
+            utc("2026-06-01T00:00:00Z"),
+            utc("2026-06-01T23:00:00Z"),
+            Duration::minutes(30),
+            (9, 18),
+            zone("Europe/Berlin"),
+        );
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].starts_at, "2026-06-01T07:00:00+00:00");
+        assert_eq!(slots[0].ends_at, "2026-06-01T16:00:00+00:00");
+        // The machine's own zone goes through the same path without a panic.
+        let local = free_slots(
+            Vec::new(),
+            utc("2026-06-01T00:00:00Z"),
+            utc("2026-06-03T00:00:00Z"),
+            Duration::minutes(30),
+            (0, 24),
+            chrono::Local,
+        );
+        assert!(!local.is_empty());
     }
 }

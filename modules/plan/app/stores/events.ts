@@ -7,7 +7,7 @@ import type {
   Occurrence,
   SeriesScope,
 } from '#plan/types'
-import { spannedDayKeys } from '#plan/utils/datetime'
+import { seriesWhenPatch, spannedDayKeys } from '#plan/utils/datetime'
 
 /**
  * The occurrences currently on screen.
@@ -37,8 +37,10 @@ export const useEventsStore = defineStore('plan/events', () => {
    * and the second day has to be able to find it. The views clamp their own
    * half of it (see `daySegment`).
    *
-   * All-day events stay keyed on their first day — the all-day strip lays a
-   * multi-day span out by column, not by bucket.
+   * A multi-day all-day event lands in every day it covers too, so the month
+   * and agenda views show it on its third day — and when it began before the
+   * grid did. The all-day strip of the time grid lays spans out by column and
+   * does not read these buckets.
    */
   const byDay = computed(() => {
     const map = new Map<string, Occurrence[]>()
@@ -48,11 +50,6 @@ export const useEventsStore = defineStore('plan/events', () => {
       else map.set(key, [occ])
     }
     for (const occ of occurrences.value) {
-      if (occ.isAllDay) {
-        const key = (occ.startsOn ?? '').slice(0, 10)
-        if (key) push(key, occ)
-        continue
-      }
       for (const key of spannedDayKeys(occ)) push(key, occ)
     }
     return map
@@ -117,11 +114,19 @@ export const useEventsStore = defineStore('plan/events', () => {
    *
    * `this`      — an override keyed on the instance's original start.
    * `following` — cut the old series the day before, then start a new one.
-   * `all`       — edit the series itself.
+   * `all`       — edit the series itself. `patch` holds only what changed on
+   *               the instance; a change of time moves the series start by
+   *               the same amount (see `seriesWhenPatch`).
    */
   async function applyToSeries(occ: Occurrence, scope: SeriesScope, patch: EventPatch) {
-    if (!occ.isRecurring || scope === 'all') {
+    if (!occ.isRecurring) {
       await update(occ.eventId, patch)
+      return
+    }
+
+    if (scope === 'all') {
+      const series = await getEvent(occ.eventId)
+      await update(occ.eventId, seriesWhenPatch(series, occ, patch))
       return
     }
 
@@ -138,10 +143,13 @@ export const useEventsStore = defineStore('plan/events', () => {
 
     // 'following': the tail becomes its own series so the head keeps its history.
     const original = await getEvent(occ.eventId)
-    await invoke<boolean>('plugin:plan|truncate_series', {
+    // A COUNT series hands back what is left of its count — the tail must not
+    // start counting from the beginning again.
+    const tailRule = await invoke<string | null>('plugin:plan|truncate_series', {
       eventId: occ.eventId,
       occurrenceStart: occ.occurrenceStart,
     })
+    const rule = patch.rrule ?? original.rrule
     await create({
       calendarId: patch.calendarId ?? original.calendarId,
       title: patch.title ?? original.title,
@@ -153,7 +161,7 @@ export const useEventsStore = defineStore('plan/events', () => {
       endsOn: patch.endsOn ?? occ.endsOn,
       isAllDay: patch.isAllDay ?? occ.isAllDay,
       tz: original.tz,
-      rrule: patch.rrule ?? original.rrule,
+      rrule: rule === original.rrule ? (tailRule ?? rule) : rule,
       color: patch.color ?? original.color,
     })
   }
@@ -171,7 +179,7 @@ export const useEventsStore = defineStore('plan/events', () => {
         patch: null,
       })
     } else {
-      await invoke<boolean>('plugin:plan|truncate_series', {
+      await invoke<string | null>('plugin:plan|truncate_series', {
         eventId: occ.eventId,
         occurrenceStart: occ.occurrenceStart,
       })

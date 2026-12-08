@@ -9,7 +9,7 @@
 import { useCalendarsStore } from '#plan/stores/calendars'
 import { useEventsStore } from '#plan/stores/events'
 import { useAppStore } from '#plan/stores/app'
-import type { CalendarColor, Occurrence, SeriesScope } from '#plan/types'
+import type { CalendarColor, EventPatch, Occurrence, SeriesScope } from '#plan/types'
 import { addDays, atMinutes, formatTime, fromKey, localZone, startOfDay, toKey } from '#plan/utils/datetime'
 
 const props = defineProps<{
@@ -40,6 +40,9 @@ const error = ref('')
 
 const scopeAsk = ref<null | 'save' | 'delete'>(null)
 
+/** The form as it was filled in from the instance — what "changed" compares to. */
+let hydrated: Payload | null = null
+
 const isEditing = computed(() => !!props.occurrence)
 const isSeries = computed(() => !!props.occurrence?.isRecurring)
 
@@ -50,6 +53,7 @@ function timeString(date: Date): string {
 function hydrate() {
   error.value = ''
   scopeAsk.value = null
+  hydrated = null
   const occ = props.occurrence
 
   if (!occ) {
@@ -88,6 +92,7 @@ function hydrate() {
     dateTo.value = toKey(end)
     timeTo.value = timeString(end)
   }
+  hydrated = formPayload()
 }
 
 watch(() => [props.occurrence, props.at], hydrate, { immediate: true, deep: false })
@@ -160,11 +165,8 @@ function validate(): string {
   return ''
 }
 
-async function save(scope: SeriesScope = 'all') {
-  error.value = validate()
-  if (error.value) return
-
-  const payload = {
+function formPayload() {
+  return {
     ...buildPayload(),
     title: title.value.trim(),
     calendarId: calendarId.value,
@@ -173,12 +175,57 @@ async function save(scope: SeriesScope = 'all') {
     rrule: rrule.value,
     color: color.value,
   }
+}
+
+type Payload = ReturnType<typeof formPayload>
+
+const WHEN_FIELDS = new Set(['isAllDay', 'startsAt', 'endsAt', 'startsOn', 'endsOn'])
+
+/**
+ * A rule as comparable text. The recurrence field rewrites a stored rule
+ * (UNTIL as a bare date, INTERVAL=1 dropped) without changing what it means,
+ * and that alone must not count as an edit — a new rule drops the exceptions.
+ */
+function ruleKey(raw: string | null): string {
+  if (!raw) return ''
+  return raw
+    .replace(/^RRULE:/i, '')
+    .split(';')
+    .map((part) => part.trim().toUpperCase())
+    .filter((part) => part && part !== 'INTERVAL=1')
+    .map((part) => (part.startsWith('UNTIL=') ? part.slice(0, 14) : part))
+    .sort()
+    .join(';')
+}
+
+/**
+ * Only what the user changed. "All events" must not restate the clicked
+ * instance's start as the series start — that dropped every earlier instance
+ * and every exception. The when-fields travel together.
+ */
+function changedFields(payload: Payload): EventPatch {
+  const before = hydrated
+  if (!before) return payload
+  const keys = Object.keys(payload) as (keyof Payload)[]
+  const differs = (key: keyof Payload) =>
+    key === 'rrule' ? ruleKey(payload.rrule) !== ruleKey(before.rrule) : payload[key] !== before[key]
+  const whenChanged = keys.some((key) => WHEN_FIELDS.has(key) && differs(key))
+  return Object.fromEntries(
+    keys.filter((key) => (WHEN_FIELDS.has(key) ? whenChanged : differs(key))).map((key) => [key, payload[key]]),
+  ) as EventPatch
+}
+
+async function save(scope: SeriesScope = 'all') {
+  error.value = validate()
+  if (error.value) return
+
+  const payload = formPayload()
 
   try {
     if (!props.occurrence) {
       await events.create({ ...payload, tz: localZone() })
-    } else if (isSeries.value && scope !== 'all') {
-      await events.applyToSeries(props.occurrence, scope, payload)
+    } else if (isSeries.value) {
+      await events.applyToSeries(props.occurrence, scope, scope === 'all' ? changedFields(payload) : payload)
     } else {
       await events.update(props.occurrence.eventId, payload)
     }
