@@ -69,6 +69,13 @@ def _fetch_start(config: RunConfig, trend: TrendKind | None = None) -> dt.date:
     passes its own kind."""
 
     bars = warmup_bars(_variant_config(config, trend or config.indicator.trend).indicator)
+    if bars == 0 and config.warm_ema_bars > 0 and (trend or config.indicator.trend) == "ema_cross":
+        # Live tracking: the EMA cross starts warmed up, like the live signal (RunConfig.warm_ema_bars).
+        bars = config.warm_ema_bars
+        if config.cadence.is_intraday:
+            per_day = {"1h": 24, "4h": 6, "12h": 2}[config.cadence.value]
+            return config.start_date - dt.timedelta(days=bars // per_day + 2)
+        return config.start_date - dt.timedelta(days=bars)
     if bars == 0:
         return config.start_date
     if config.cadence.is_intraday:

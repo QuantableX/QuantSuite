@@ -296,6 +296,9 @@ class RunConfig:
     single_asset: SingleAssetConfig = field(default_factory=SingleAssetConfig)
     # None = portfolio mode off: one holding, exactly the original engine.
     portfolio: PortfolioConfig | None = None
+    #: Live tracking only: the EMA cross warmed up over this many bars before ``start_date``, as the live signal is.
+    #: Backtests keep 0 (no pre-fetch), so their results stay comparable with the Pine version.
+    warm_ema_bars: int = 0
 
     def __post_init__(self):
         if self.mode not in ("rotation", "single_asset"):

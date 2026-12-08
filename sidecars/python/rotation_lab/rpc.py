@@ -203,6 +203,7 @@ def _build_config(raw: dict[str, Any]) -> RunConfig:
         slippage_rate=float(raw.get("slippageRate", raw.get("slippage_rate", 0.0))),
         min_request_interval=float(raw.get("minRequestInterval", raw.get("min_request_interval", 1.2))),
         portfolio=_build_portfolio(raw.get("portfolio"), mode),
+        warm_ema_bars=max(0, int(raw.get("warmEmaBars", 0) or 0)),
     )
 
 
@@ -406,6 +407,14 @@ def _method_live(params: dict[str, Any]) -> dict[str, Any]:
     if start.isoformat() != value or start > as_of or as_of > today:
         raise ValueError("Live start day must be on or before the evaluation day, which cannot be after today")
     raw.update(startDate=start.isoformat(), endDate=as_of.isoformat(), compareTrends=[])
+    # The replay of the live window warms its EMA cross up like the live signal does (_method_live_snapshot's
+    # history), so the tracking curve holds what the bot held from the first day on.
+    tracked = _build_config(raw)
+    # Rotation only: Single Asset's live signal takes no EMA warm-up either (it uses _fetch_start), so its replay
+    # already agrees with it.
+    if tracked.mode == "rotation" and tracked.indicator.trend == "ema_cross":
+        bars = tracked.indicator.ema_cross.slow_length * 8
+        raw["warmEmaBars"] = bars if tracked.cadence.is_intraday else max(bars, 180)
     request = {**params, "asOf": as_of.isoformat(), "config": raw}
     snapshot = _method_live_snapshot(request, progress=lambda label, value: _notify(
         "progress", {"label": label, "value": min(1.0, max(0.0, value)) * 0.25}))
