@@ -855,6 +855,10 @@ impl BotRuntime {
         let position = self.open_positions[idx].clone();
         let fill = match broker.close_short(&filters, position.quantity) {
             Ok(fill) => fill,
+            Err(e) if e.starts_with(crate::broker::UNKNOWN_OUTCOME) => {
+                self.exit_unknown(&e, effects);
+                return;
+            }
             Err(e) => {
                 effects.push(Effect::Log {
                     level: "error",
@@ -874,6 +878,7 @@ impl BotRuntime {
         } else {
             (position.clone(), None)
         };
+        let rest = rest.map(|rest| Position { closing: rest.closing && fill.unknown.is_none(), ..rest });
         let total_fee = closed.entry_fee + fill.fee_quote;
         let pnl = (position.entry_price - fill.avg_price) * qty - total_fee;
         self.balance += closed.reserved_margin + (position.entry_price - fill.avg_price) * qty - fill.fee_from_cash(&quote);
@@ -916,7 +921,10 @@ impl BotRuntime {
                 fill.order_id
             ),
         });
-        self.note_rest(stays_open, left, effects);
+        match &fill.unknown {
+            Some(why) => self.exit_unknown(why, effects),
+            None => self.note_rest(stays_open, left, effects),
+        }
     }
 
     /// Market-sell `open_positions[idx]` through the broker and book the fill.
@@ -943,6 +951,7 @@ impl BotRuntime {
                 self.order_errors = 0;
                 self.book_live_exit(idx, fill, now, effects);
             }
+            Err(e) if e.starts_with(crate::broker::UNKNOWN_OUTCOME) => self.exit_unknown(&e, effects),
             Err(e) => {
                 effects.push(Effect::Log {
                     level: "error",
@@ -972,6 +981,20 @@ impl BotRuntime {
                 reason: format!("{} {} could not be closed {} times in a row and the bot keeps trying. The last answer: {error}", self.pair, self.open_positions[idx].side, self.order_errors),
             });
         }
+    }
+
+    /// An exit order whose outcome is unknown: it may have sold. A second exit
+    /// could sell coins the bot does not own on a shared account, so nothing
+    /// more is sent by itself and the bot pauses until the user has checked
+    /// the exchange (a pause also stops a new signal from selling again).
+    fn exit_unknown(&mut self, why: &str, effects: &mut Vec<Effect>) {
+        effects.push(Effect::Log { level: "error", message: format!("Live exit of {}: {why}", self.pair) });
+        effects.push(Effect::Pause {
+            reason: format!(
+                "An exit order of {} has an unknown outcome; the bot sends nothing more for it. Check the exchange (and close what is left there), then resume.",
+                self.pair
+            ),
+        });
     }
 
     /// Whether an exit is still waiting to go through.
@@ -1083,6 +1106,8 @@ impl BotRuntime {
         } else {
             (position.clone(), None)
         };
+        // An order after the first fills with an unknown outcome: the rest is not sold again by itself.
+        let rest = rest.map(|rest| Position { closing: rest.closing && fill.unknown.is_none(), ..rest });
         let quote = self.quote_asset();
         let proceeds = fill.quote_amount - fill.fee_from_cash(&quote);
         self.balance += proceeds;
@@ -1131,7 +1156,10 @@ impl BotRuntime {
                 fill.order_id
             ),
         });
-        self.note_rest(stays_open, left, effects);
+        match &fill.unknown {
+            Some(why) => self.exit_unknown(why, effects),
+            None => self.note_rest(stays_open, left, effects),
+        }
     }
 }
 
@@ -1393,6 +1421,7 @@ mod tests {
             fee_asset: "BTC".into(),
             fee_amount: 0.0000015625,
             fee_estimated: false,
+            unknown: None,
         }
     }
 
@@ -1459,6 +1488,33 @@ mod tests {
         assert_eq!(rt.order_errors, 0);
         assert_eq!(trades(&fourth)[0].exit_price, Some(63_000.0));
         assert_eq!(calls(&rt).len(), 5);
+    }
+
+    /// An exit order with an unknown outcome (it may have sold): what filled is
+    /// booked, nothing more is sent by itself and the bot pauses until the user
+    /// has checked the exchange (review 2026-12-08).
+    #[test]
+    fn an_exit_with_an_unknown_outcome_pauses_and_sells_nothing_more() {
+        let mut partial = fill_of("sell-1", 65_000.0, 0.006);
+        partial.unknown = Some("order qs-2: timeout; the outcome is unknown".into());
+        let mut rt = live_runtime(vec![Ok(fill_of("buy-1", 64_000.0, 0.01)), Ok(partial)]);
+        rt.place(buy(0.0), "t0");
+        let effects = rt.place(sell(0.0), "t1");
+        assert_eq!(pauses(&effects), 1);
+        assert_eq!(rt.open_positions.len(), 1, "the rest stays on the books");
+        assert!(!rt.has_closing(), "and is not sold again by itself");
+        assert!(rt.retry_exits("t2").is_empty());
+        assert_eq!(calls(&rt).len(), 2);
+
+        // The first exit order itself unknown: nothing booked, nothing retried.
+        let mut rt = live_runtime(vec![Ok(fill_of("buy-1", 64_000.0, 0.01)), Err(format!("{}: timeout", crate::broker::UNKNOWN_OUTCOME))]);
+        rt.place(buy(0.0), "t0");
+        let effects = rt.place(sell(0.0), "t1");
+        assert_eq!(pauses(&effects), 1);
+        assert_eq!(rt.open_positions.len(), 1);
+        assert!(!rt.has_closing());
+        assert!(rt.retry_exits("t2").is_empty());
+        assert_eq!(calls(&rt).len(), 2);
     }
 
     /// What a thin book leaves over goes on the next poll, without a new signal.
@@ -1558,6 +1614,7 @@ mod tests {
             fee_asset: "USDT".into(),
             fee_amount: 0.1,
             fee_estimated: false,
+            unknown: None,
         };
         let sell_fill = Fill {
             order_id: "sell-2".into(),
@@ -1569,6 +1626,7 @@ mod tests {
             fee_asset: "USDT".into(),
             fee_amount: 0.1014,
             fee_estimated: false,
+            unknown: None,
         };
         let mut rt = live_runtime(vec![Ok(buy_fill), Ok(sell_fill)]);
         rt.place(buy(0.0), "t0");
@@ -1599,6 +1657,7 @@ mod tests {
             fee_asset: "USDT".into(),
             fee_amount: price * qty * 0.001,
             fee_estimated: false,
+            unknown: None,
         }
     }
 
@@ -1775,6 +1834,7 @@ mod tests {
             fee_asset: "USDT".into(),
             fee_amount: 0.09984,
             fee_estimated: false,
+            unknown: None,
         })]);
         let effects = rt.place(sell(0.0), "t0");
         assert!(logs(&effects)[0].contains("long-only"));
@@ -1801,6 +1861,7 @@ mod tests {
             fee_asset: "USDT".into(),
             fee_amount: price * qty * 0.00045,
             fee_estimated: false,
+            unknown: None,
         }
     }
 

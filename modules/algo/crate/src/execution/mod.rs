@@ -208,6 +208,118 @@ mod tests {
         }
     }
 
+    /// The daily turnover cap counts the run's own mode: a paper day's fills on
+    /// the account never use up the live cap (review 2026-12-08).
+    #[test]
+    fn paper_fills_never_use_up_the_live_turnover_cap() {
+        let conn = db();
+        let venue = MockVenue::new(false);
+        let engine = Engine::new(GuardConfig { daily_turnover_cap: Some(15_000.0), ..GuardConfig::default() });
+        // Paper sells 0.1 BTC (10,000) on the account.
+        venue.fund("BTC", 0.1);
+        seed(&conn, "x7", &[("BTC", 0.1)]);
+        let mut paper = request("p1", Target::Flat, "x7");
+        paper.mode = Mode::Paper;
+        let rec = engine.run(&SqliteStore { conn: &conn }, &venue, &paper).unwrap();
+        assert_eq!(rec.status, RunStatus::Done, "{:?}", rec.errors);
+        // Live's own 10,000 fits its 15,000 cap.
+        venue.fund("BTC", 0.1);
+        seed(&conn, "x7", &[("BTC", 0.1)]);
+        let rec = engine.run(&SqliteStore { conn: &conn }, &venue, &request("l1", Target::Flat, "x7")).unwrap();
+        assert_eq!(rec.status, RunStatus::Done, "{:?}", rec.errors);
+        // A second live sale of the same size does not.
+        venue.fund("BTC", 0.1);
+        seed(&conn, "x7", &[("BTC", 0.1)]);
+        let rec = engine.run(&SqliteStore { conn: &conn }, &venue, &request("l2", Target::Flat, "x7")).unwrap();
+        assert!(rec.errors.first().is_some_and(|e| e.starts_with("daily_turnover")), "{:?}", rec.errors);
+    }
+
+    /// A Disarm during a live run stops the legs not sent yet: the run re-reads
+    /// its Manual rows before every order, like the kill switch (review 2026-12-08).
+    #[test]
+    fn a_disarm_during_a_live_run_stops_the_orders_left() {
+        let conn = db();
+        let venue = MockVenue::new(false);
+        venue.fund("BTC", 0.1);
+        seed(&conn, "x8", &[("BTC", 0.1)]);
+        {
+            let db = conn.lock().unwrap();
+            crate::manual::save_settings(&db, "sys-a", &crate::manual::ManualSettings::default()).unwrap();
+            crate::manual::set_armed(&db, "sys-a", false, false).unwrap();
+        }
+        let mut req = request("d1", Target::Flat, "x8");
+        req.armed_rows = vec!["sys-a".into()];
+        let rec = Engine::default().run(&SqliteStore { conn: &conn }, &venue, &req).unwrap();
+        assert_eq!(rec.status, RunStatus::GuardStopped);
+        assert!(rec.errors[0].starts_with("armed: sys-a was disarmed during the run"), "{:?}", rec.errors);
+        assert!(SqliteStore { conn: &conn }.orders("d1").unwrap().is_empty(), "nothing was sent");
+        // Still armed: the run goes through.
+        crate::manual::set_armed(&conn.lock().unwrap(), "sys-a", true, false).unwrap();
+        let mut req = request("d2", Target::Flat, "x8");
+        req.armed_rows = vec!["sys-a".into()];
+        let rec = Engine::default().run(&SqliteStore { conn: &conn }, &venue, &req).unwrap();
+        assert_eq!(rec.status, RunStatus::Done, "{:?}", rec.errors);
+    }
+
+    /// A run left Interrupted past its window is settled before the next day's
+    /// run: the lost answer is looked up, its fill booked, nothing else traded
+    /// (review 2026-12-08).
+    #[test]
+    fn an_interrupted_run_of_an_earlier_day_is_settled_not_traded_on() {
+        let conn = db();
+        let mut venue = MockVenue::new(false);
+        // The buy goes through but its answer is lost, and the venue cannot be asked.
+        venue.lose_answer_on = Some(2);
+        venue.fund("BTC", 0.1);
+        seed(&conn, "x13", &[("BTC", 0.1)]);
+        let rec = Engine::default().run(&SqliteStore { conn: &conn }, &venue, &request("r13", Target::Hold("ETH".into()), "x13")).unwrap();
+        assert_eq!(rec.status, RunStatus::Interrupted, "{:?}", rec.errors);
+        assert_eq!(SqliteStore { conn: &conn }.holdings("system:lces", "x13").unwrap().get("ETH"), None, "not booked yet");
+        // Next day: the venue answers again. Settling books the buy and sends nothing.
+        let calls = venue.calls();
+        let settled = Engine::default().settle(&SqliteStore { conn: &conn }, &venue, "r13").unwrap();
+        assert_eq!(settled.status, RunStatus::Partial, "{:?}", settled.errors);
+        assert_eq!(venue.calls(), calls, "nothing was traded");
+        let books = SqliteStore { conn: &conn }.holdings("system:lces", "x13").unwrap();
+        assert!(books["ETH"] > 2.49, "{books:?}");
+        // Settled once: a second call returns it as it is.
+        assert_eq!(Engine::default().settle(&SqliteStore { conn: &conn }, &venue, "r13").unwrap().status, RunStatus::Partial);
+    }
+
+    /// The open rest of a partly closed journal row keeps its share of the
+    /// entry fee; it was written with 0, so that part never reached a PnL
+    /// (review 2026-12-08).
+    #[test]
+    fn a_partly_closed_journal_row_keeps_its_share_of_the_entry_fee() {
+        let conn = db();
+        let venue = MockVenue::new(false);
+        venue.fund("BTC", 0.1);
+        seed(&conn, "x14", &[("BTC", 0.1)]);
+        let rec = Engine::default().run(&SqliteStore { conn: &conn }, &venue, &request("r14a", Target::Hold("ETH".into()), "x14")).unwrap();
+        assert_eq!(rec.status, RunStatus::Done, "{:?}", rec.errors);
+        let rows = || -> Vec<(f64, f64, bool)> {
+            let db = conn.lock().unwrap();
+            let mut stmt = db
+                .prepare("SELECT quantity, fee, exit_time IS NULL FROM trades WHERE strategy_id = 'system:lces' AND pair = 'ETH/USDT' ORDER BY rowid")
+                .unwrap();
+            let all = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect();
+            all
+        };
+        let first = rows();
+        assert_eq!(first.len(), 1, "{first:?}");
+        let (qty0, fee0, _) = first[0];
+        assert!(fee0 > 0.0, "{first:?}");
+        let weights: BTreeMap<String, f64> = [("ETH".to_string(), 0.5), ("USDT".to_string(), 0.5)].into_iter().collect();
+        let half = Target::Portfolio(super::store::PortfolioTarget { weights, rebalance: true });
+        let rec = Engine::default().run(&SqliteStore { conn: &conn }, &venue, &request("r14b", half, "x14")).unwrap();
+        assert_eq!(rec.status, RunStatus::Done, "{:?}", rec.errors);
+        let open: Vec<(f64, f64, bool)> = rows().into_iter().filter(|r| r.2).collect();
+        assert_eq!(open.len(), 1, "{open:?}");
+        let (qty_open, fee_open, _) = open[0];
+        assert!(qty_open < qty0 && qty_open > 0.0);
+        assert!((fee_open - fee0 * qty_open / qty0).abs() < 1e-9, "open {fee_open} of {fee0}");
+    }
+
     fn db() -> Mutex<Connection> {
         let conn = Connection::open_in_memory().unwrap();
         crate::db::init_db(&conn).unwrap();
@@ -235,6 +347,7 @@ mod tests {
             initial_capital: None,
             initial_holdings: None,
             leverage: 1.0,
+            armed_rows: Vec::new(),
         }
     }
 
@@ -625,6 +738,7 @@ mod live_paper {
             initial_capital: Some(1_000.0),
             initial_holdings: None,
             leverage: 1.0,
+            armed_rows: Vec::new(),
         };
         let store = SqliteStore { conn: &conn };
         let rec = Engine::default().run(&store, &paper, &req).unwrap();

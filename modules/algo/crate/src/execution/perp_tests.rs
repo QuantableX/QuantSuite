@@ -177,6 +177,7 @@ fn req(run_id: &str, target: Target, leverage: f64) -> RunRequest {
         initial_capital: Some(10_000.0),
         initial_holdings: None,
         leverage,
+        armed_rows: Vec::new(),
     }
 }
 

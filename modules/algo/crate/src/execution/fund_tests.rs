@@ -61,6 +61,7 @@ fn batch(store: &SqliteStore, account: &str, close: &str, funds: &[FundInput]) -
         quote: "USDT".into(),
         close: close.into(),
         armed: true,
+        armed_rows: Vec::new(),
         data_fresh: true,
         prices: refs(),
         slices,

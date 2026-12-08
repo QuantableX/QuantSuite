@@ -136,6 +136,12 @@ pub fn sync_account(app: &AppHandle<Wry>, exchange_id: &str) -> Result<usize, St
     if payments.is_empty() {
         return Ok(0);
     }
+    // A Manual run on the account keeps its owners' books in memory and writes them back when it ends: a payment
+    // booked meanwhile would be overwritten. While one runs the payments wait for the next sync (read from `since`;
+    // each is booked once by its key).
+    let Ok(_account) = crate::execution::engine::AccountLock::acquire(exchange_id) else {
+        return Ok(0);
+    };
     // Running live perp bots on this account, by their open positions.
     let mut holders = Vec::new();
     if let Ok(bots) = state.bots.lock() {

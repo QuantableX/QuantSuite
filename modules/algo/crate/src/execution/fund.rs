@@ -398,6 +398,8 @@ pub struct Batch {
     pub quote: String,
     pub close: String,
     pub armed: bool,
+    /// Live: the funds' Manual rows, re-read before every order (a Disarm during the run stops it).
+    pub armed_rows: Vec<String>,
     pub data_fresh: bool,
     pub prices: BTreeMap<String, f64>,
     pub slices: Vec<PlannedSlice>,
@@ -513,6 +515,7 @@ pub fn run_batch(engine: &Engine, store: &dyn RunStore, venue: &dyn ExecutionVen
         initial_capital: None,
         initial_holdings: None,
         leverage: 1.0,
+        armed_rows: batch.armed_rows.clone(),
     };
     let record = engine.run(store, venue, &req)?;
     let orders = store.orders(&record.id)?;

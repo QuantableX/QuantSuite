@@ -195,8 +195,11 @@ pub trait RunStore {
     fn holdings(&self, owner: &str, exchange_id: &str) -> Result<Holdings, String>;
     fn set_holdings(&self, owner: &str, exchange_id: &str, holdings: &Holdings) -> Result<(), String>;
     fn kill_switch(&self) -> Result<bool, String>;
-    /// Value filled on the account on a UTC day (`YYYY-MM-DD`).
-    fn turnover(&self, exchange_id: &str, day: &str) -> Result<f64, String>;
+    /// The first of `rows` (Manual systems or funds) that is no longer armed.
+    fn disarmed(&self, rows: &[String]) -> Result<Option<String>, String>;
+    /// Value filled on the account on a UTC day (`YYYY-MM-DD`) by runs of one
+    /// mode: a paper day never uses up the live cap, nor live fills a paper one.
+    fn turnover(&self, exchange_id: &str, day: &str, mode: &str) -> Result<f64, String>;
     /// Journal rows for a fill (PLAN-AUTO-EXECUTION §2.2 step 7).
     fn book_fill(&self, booking: &FillBooking) -> Result<(), String>;
 }
@@ -437,11 +440,22 @@ impl RunStore for SqliteStore<'_> {
         kill_switch_on(&conn)
     }
 
-    fn turnover(&self, exchange_id: &str, day: &str) -> Result<f64, String> {
+    fn disarmed(&self, rows: &[String]) -> Result<Option<String>, String> {
+        let conn = lock(self.conn)?;
+        for row in rows {
+            if !crate::manual::load_row(&conn, row)?.is_some_and(|r| r.armed) {
+                return Ok(Some(row.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    fn turnover(&self, exchange_id: &str, day: &str, mode: &str) -> Result<f64, String> {
         let conn = lock(self.conn)?;
         conn.query_row(
-            "SELECT COALESCE(SUM(filled_value), 0) FROM execution_orders WHERE exchange_id = ?1 AND day = ?2",
-            params![exchange_id, day],
+            "SELECT COALESCE(SUM(o.filled_value), 0) FROM execution_orders o JOIN execution_runs r ON r.id = o.run_id
+             WHERE o.exchange_id = ?1 AND o.day = ?2 AND r.mode = ?3",
+            params![exchange_id, day, mode],
             |r| r.get(0),
         )
         .map_err(db_err)
@@ -622,12 +636,14 @@ fn close_rows(
         )
         .map_err(db_err)?;
         if row_qty - take > 1e-12 {
-            // What is left of the row stays open at its entry price.
+            // What is left of the row stays open at its entry price, with its share of the entry fee (the closed
+            // part took the rest): its PnL at the close pays the whole fee once.
+            let rest_fee = entry_fee * ((row_qty - take) / row_qty.max(1e-18));
             conn.execute(
                 "INSERT INTO trades (id, strategy_id, exchange, pair, side, entry_price, quantity, entry_time, fee, is_backtest, notes, created_at, source, fees_json, mode)
-                 SELECT ?1, strategy_id, exchange, pair, side, entry_price, ?2, entry_time, 0, 0, notes, created_at, source, NULL, mode
+                 SELECT ?1, strategy_id, exchange, pair, side, entry_price, ?2, entry_time, ?4, 0, notes, created_at, source, NULL, mode
                  FROM trades WHERE id = ?3",
-                params![uuid::Uuid::new_v4().to_string(), row_qty - take, id],
+                params![uuid::Uuid::new_v4().to_string(), row_qty - take, id, rest_fee],
             )
             .map_err(db_err)?;
         }

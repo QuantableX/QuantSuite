@@ -950,9 +950,27 @@ pub fn attempt(app: &AppHandle<Wry>, system_id: &str, close: NaiveDate) -> Resul
         initial_capital,
         initial_holdings,
         leverage: if market == MarketType::Perp { settings.leverage } else { 1.0 },
+        armed_rows: if live { vec![system_id.to_string()] } else { Vec::new() },
     };
     let engine = run_engine(&state, &settings);
     let store = SqliteStore { conn: &state.db };
+    if let Some(venue) = account.as_deref() {
+        // A run of an earlier day left Interrupted (its window passed with an order of unknown outcome) is settled
+        // first: its fills reach the books, so today's run starts from what the account really holds.
+        let stale = {
+            let db = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
+            stale_interrupted(&db, &me, &exchange_id, &req.run_id)?
+        };
+        for id in stale {
+            match engine.settle(&store, venue, &id) {
+                Ok(old) if old.status == RunStatus::Interrupted => {
+                    notes.push(format!("{id} (an earlier day) still has an order the venue cannot answer for; its books may be short"))
+                }
+                Ok(_) => notes.push(format!("{id} (an earlier day, interrupted) was settled first")),
+                Err(e) => notes.push(format!("{id} (an earlier day, interrupted) could not be settled: {e}")),
+            }
+        }
+    }
     let record = match &account {
         Some(venue) => engine.run(&store, venue.as_ref(), &req)?,
         None => {
@@ -979,6 +997,15 @@ pub fn attempt(app: &AppHandle<Wry>, system_id: &str, close: NaiveDate) -> Resul
         store.save_run(&record)?;
     }
     Ok(Some(record))
+}
+
+/// The owner's runs on the account left Interrupted, other than `today`, oldest first.
+fn stale_interrupted(conn: &Connection, owner: &str, exchange_id: &str, today: &str) -> Result<Vec<String>, String> {
+    let mut stmt = conn
+        .prepare("SELECT id FROM execution_runs WHERE owner = ?1 AND exchange_id = ?2 AND status = 'interrupted' AND id != ?3 ORDER BY started_at")
+        .map_err(|e| e.to_string())?;
+    let ids = stmt.query_map(params![owner, exchange_id, today], |r| r.get::<_, String>(0)).map_err(|e| e.to_string())?;
+    ids.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
 /// The engine with a row's own limits and the app's perp margin setting.
@@ -1390,6 +1417,7 @@ fn attempt_fund(app: &AppHandle<Wry>, row_id: &str, close: NaiveDate) -> Result<
         quote: quote.to_string(),
         close: close.to_string(),
         armed: !live || planned_ok.iter().all(|p| batch_rows.iter().any(|r| r.system_id == p.row_id && r.armed)),
+        armed_rows: if live { planned_ok.iter().map(|p| p.row_id.clone()).collect() } else { Vec::new() },
         // A slice without fresh data keeps what it holds (plan_fund); the others trade.
         data_fresh: true,
         prices,
@@ -2122,6 +2150,11 @@ pub(crate) async fn manual_execution_arm(
         let armed = checks.iter().all(|c| c.ok);
         if armed {
             let db = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
+            // The checks above ran on the settings read before their venue calls: a Save meanwhile was not checked.
+            let now = load_row(&db, &system_id)?;
+            if now.map(|r| serde_json::to_value(&r.settings).ok()) != Some(serde_json::to_value(&row.settings).ok()) {
+                return Err("The settings changed while they were being checked; arm again.".into());
+            }
             set_armed(&db, &system_id, true, ack)?;
         }
         wake();
@@ -2686,6 +2719,7 @@ mod tests {
             initial_capital: Some(10_000.0),
             initial_holdings: None,
             leverage: 1.0,
+            armed_rows: Vec::new(),
         };
         let store = SqliteStore { conn: &conn };
         let rec = Engine::default().run(&store, &paper, &req).unwrap();
