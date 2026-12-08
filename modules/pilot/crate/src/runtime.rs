@@ -700,7 +700,12 @@ impl Run {
 
     /// Graceful: the CLI exits when its stdin closes; a kill follows if not.
     fn close(self: &Arc<Self>) {
-        lock(&self.stdin).take();
+        // A write stuck on a full pipe holds stdin: closing waits for nothing, the kill below ends that write.
+        match self.stdin.try_lock() {
+            Ok(mut stdin) => drop(stdin.take()),
+            Err(std::sync::TryLockError::Poisoned(p)) => drop(p.into_inner().take()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
         let me = Arc::downgrade(self);
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(5));
@@ -710,12 +715,16 @@ impl Run {
         });
     }
 
+    /// The process first, then its stdin: a write blocked on a full pipe holds the stdin lock until the
+    /// process is gone, so taking stdin first made Stop wait forever.
     fn kill(&self) {
-        lock(&self.stdin).take();
         kill_tree(self.pid);
-        if let Some(child) = lock(&self.child).as_mut() {
-            let _ = child.kill();
+        if let Ok(mut child) = self.child.try_lock() {
+            if let Some(child) = child.as_mut() {
+                let _ = child.kill();
+            }
         }
+        lock(&self.stdin).take();
     }
 }
 
@@ -799,11 +808,31 @@ pub fn read_bounded_line(reader: &mut impl BufRead, max: usize, buf: &mut Vec<u8
     }
 }
 
+/// A thread's send in progress; dropping it lets the next one in.
+struct Sending<'a> {
+    set: &'a Mutex<HashSet<String>>,
+    id: String,
+}
+
+impl<'a> Sending<'a> {
+    fn claim(set: &'a Mutex<HashSet<String>>, id: &str) -> Option<Self> {
+        lock(set).insert(id.to_string()).then(|| Self { set, id: id.to_string() })
+    }
+}
+
+impl Drop for Sending<'_> {
+    fn drop(&mut self) {
+        lock(self.set).remove(&self.id);
+    }
+}
+
 pub struct Runtime {
     db: Arc<Database>,
     sink: EventSink,
     seqs: Arc<Seqs>,
     runs: Mutex<HashMap<String, Arc<Run>>>,
+    /// Threads with a send on its way: a second one waits for nothing and is refused (two turns at once).
+    sending: Mutex<HashSet<String>>,
     catalogs: Mutex<HashMap<String, (Instant, Catalog)>>,
     me: Mutex<Weak<Runtime>>,
     on_turn_end: Mutex<Option<TurnEndHook>>,
@@ -821,6 +850,7 @@ impl Runtime {
             sink,
             seqs: Arc::new(Seqs::default()),
             runs: Mutex::new(HashMap::new()),
+            sending: Mutex::new(HashSet::new()),
             catalogs: Mutex::new(HashMap::new()),
             me: Mutex::new(Weak::new()),
             on_turn_end: Mutex::new(None),
@@ -911,6 +941,8 @@ impl Runtime {
         plan: impl FnOnce() -> Result<LaunchPlan, String>,
         key: &str,
     ) -> Result<String, String> {
+        // From the check below to the turn being set nothing else may start a turn here, or two run at once.
+        let _sending = Sending::claim(&self.sending, thread_id).ok_or("a message to this thread is already on its way")?;
         if self.run(thread_id).is_some_and(|r| r.turn_active()) {
             return Err("the agent is still working on this thread".into());
         }
@@ -1038,7 +1070,12 @@ impl Runtime {
         let me = lock(&self.me).clone();
         let pumped = run.clone();
         std::thread::spawn(move || pump(me, pumped, stdout));
-        lock(&self.runs).insert(thread_id.to_string(), run.clone());
+        let displaced = lock(&self.runs).insert(thread_id.to_string(), run.clone());
+        // Never two processes for one thread: one replaced here would run on unseen.
+        if let Some(old) = displaced.filter(|old| !Arc::ptr_eq(old, &run)) {
+            old.interrupting.store(true, Ordering::SeqCst);
+            old.kill();
+        }
         self.reap();
         Ok(run)
     }
@@ -1132,10 +1169,7 @@ impl Runtime {
         };
         run.interrupting.store(true, Ordering::SeqCst);
         let lines = lock(&run.driver).interrupt();
-        if run.write(&lines).is_err() {
-            run.kill();
-            return Ok(());
-        }
+        // Armed before the write: a write blocked on a full pipe is ended by this kill, not waited for.
         let watched = Arc::downgrade(&run);
         std::thread::spawn(move || {
             std::thread::sleep(INTERRUPT_GRACE);
@@ -1145,6 +1179,9 @@ impl Runtime {
                 }
             }
         });
+        if run.write(&lines).is_err() {
+            run.kill();
+        }
         Ok(())
     }
 
@@ -1612,6 +1649,36 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(200));
         }
+    }
+
+    /// Two sends on one thread at the same moment (a double send, the queue and the user): the second is refused
+    /// while the first is on its way, so the thread never gets two turns or two processes.
+    #[test]
+    fn a_second_send_waits_for_nothing_while_the_first_is_on_its_way() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        thread(&db, "t1");
+        let (sink, _) = sink();
+        let rt = Runtime::new(db.clone(), sink);
+        let plans = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (rt1, plans1) = (rt.clone(), plans.clone());
+        let first = std::thread::spawn(move || {
+            rt1.send("t1", TurnInput { text: "one".into(), ..Default::default() }, json!([]), || {
+                plans1.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(400));
+                Err("no agent in this test".into())
+            }, "k")
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let second = rt.send("t1", TurnInput { text: "two".into(), ..Default::default() }, json!([]), || {
+            plans.fetch_add(1, Ordering::SeqCst);
+            Err("no agent in this test".into())
+        }, "k");
+        assert_eq!(second.unwrap_err(), "a message to this thread is already on its way");
+        assert!(first.join().unwrap().is_err());
+        assert_eq!(plans.load(Ordering::SeqCst), 1);
+        // Done: the next send goes through to its launch again.
+        let third = rt.send("t1", TurnInput { text: "three".into(), ..Default::default() }, json!([]), || Err("no agent in this test".into()), "k");
+        assert_eq!(third.unwrap_err(), "no agent in this test");
     }
 
     /// Live, opt-in: `cargo test -p tauri-plugin-pilot -- --ignored live_claude --nocapture`.

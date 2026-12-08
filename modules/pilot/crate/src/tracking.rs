@@ -140,11 +140,21 @@ pub fn resolve(root: &Path, cwd: &Path, raw: &str) -> Result<(String, PathBuf), 
     if rel_lower.is_empty() {
         return Err("is the folder itself".into());
     }
-    // A symlinked folder on the way may point elsewhere.
-    if let (Ok(real_root), Some(parent)) = (std::fs::canonicalize(root), norm.parent()) {
-        if let Ok(real_parent) = std::fs::canonicalize(parent) {
-            if !key(&real_parent).starts_with(&key(&real_root)) {
-                return Err("goes through a link that leaves the folder".into());
+    // A linked folder on the way, or the file itself as a link, may point elsewhere: the deepest part of the
+    // path that exists, resolved, must be the root or under it (with the separator: `proj2` is not in `proj`).
+    if let Ok(real_root) = std::fs::canonicalize(root) {
+        let real_root = key(&real_root).trim_end_matches('/').to_string();
+        let mut probe = norm.clone();
+        loop {
+            if let Ok(real) = std::fs::canonicalize(&probe) {
+                let k = key(&real);
+                if k != real_root && !k.starts_with(&format!("{real_root}/")) {
+                    return Err("goes through a link that leaves the folder".into());
+                }
+                break;
+            }
+            if !probe.pop() {
+                break;
             }
         }
     }
@@ -614,6 +624,23 @@ mod tests {
 
     fn files(f: &Finished) -> Vec<(String, String, i64, i64)> {
         f.files.iter().map(|c| (c.change.path.clone(), c.change.status.clone(), c.change.added, c.change.removed)).collect()
+    }
+
+    /// A junction inside the folder that points to a sibling whose name starts like the folder's
+    /// (`proj` -> `proj2`) leaves it: the check compares whole path parts, not text prefixes.
+    #[cfg(windows)]
+    #[test]
+    fn a_link_to_a_sibling_with_the_same_prefix_leaves_the_folder() {
+        let base = dir();
+        let (proj, sibling) = (base.join("proj"), base.join("proj2"));
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(proj.join("out")).arg(&sibling).output().unwrap();
+        assert!(made.status.success());
+        assert!(resolve(&proj, &proj, "out/secret.txt").is_err());
+        assert!(resolve(&proj, &proj, "src/fine.txt").is_ok());
+        std::fs::remove_dir(proj.join("out")).unwrap();
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

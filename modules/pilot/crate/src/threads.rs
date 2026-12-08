@@ -3404,9 +3404,9 @@ pub fn pilot_thread_regenerate_title(state: State<'_, PilotState>, id: String) -
     let adapter = adapters::find(&settings, "claude").ok_or("Claude Code is not a known adapter")?;
     let exe = providers::resolve(&adapter, &settings).ok_or("Claude Code was not found")?;
     let mut cmd = providers::base_cmd(Path::new(&exe.program));
+    // The conversation goes in on stdin, never on the command line (a shim's line passes through cmd.exe).
     cmd.args(&exe.prefix).args([
         "-p",
-        &prompt,
         "--model",
         "haiku",
         "--output-format",
@@ -3417,7 +3417,7 @@ pub fn pilot_thread_regenerate_title(state: State<'_, PilotState>, id: String) -
         r#"{"disableAllHooks":true}"#,
     ]);
     cmd.current_dir(std::env::temp_dir());
-    let (ok, out, err) = providers::run_capture_split(cmd, std::time::Duration::from_secs(60))?;
+    let (ok, out, err) = providers::run_with_input(cmd, Some(prompt), std::time::Duration::from_secs(60))?;
     let title = clean_title(&out);
     if !ok || title.is_empty() {
         let why = err.lines().chain(out.lines()).map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default();

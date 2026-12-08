@@ -780,6 +780,8 @@ fn pilot_session_delete(app: AppHandle, state: State<'_, PilotState>, id: String
     crew::on_thread_deleted(&app, &state, &id);
     stop_live(&app, &state, &id);
     state.runtime.stop(&id);
+    // Its drawer terminals (shells, dev servers, project actions) go with it.
+    terminals::close_thread(&app, &state.drawer, &id);
     // The thread's checkpoints go with it (card 11).
     if let Some(root) = state.db.get_session(&id).ok().flatten().and_then(|m| checkpoints::repo_root(Path::new(&m.cwd))) {
         checkpoints::prune(&root, &id);

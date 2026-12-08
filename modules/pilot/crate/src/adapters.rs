@@ -329,7 +329,7 @@ fn expand(token: &str, input: &LaunchInput<'_>, model: &str) -> String {
     token
         .replace("{cwd}", &input.meta.cwd)
         .replace("{session}", &input.meta.id)
-        .replace("{title}", &input.meta.title)
+        .replace("{title}", &shell_safe_title(&input.meta.title))
         .replace("{mode}", &input.meta.mode)
         .replace("{model}", model)
         .replace("{vault}", &slashes(input.general_vault))
@@ -366,8 +366,9 @@ pub fn adapter_args(adapter: &Adapter, input: &LaunchInput<'_>) -> (Vec<String>,
             } else {
                 args.extend(["--session-id".into(), meta.id.clone()]);
             }
-            if !meta.title.trim().is_empty() {
-                args.extend(["-n".into(), meta.title.trim().to_string()]);
+            let title = shell_safe_title(&meta.title);
+            if !title.is_empty() {
+                args.extend(["-n".into(), title]);
             }
             if !model.is_empty() {
                 args.extend(["--model".into(), model.clone()]);
@@ -412,8 +413,9 @@ pub fn adapter_args(adapter: &Adapter, input: &LaunchInput<'_>) -> (Vec<String>,
         Kind::Pi => {
             args.extend(["--session-id".into(), meta.id.clone()]);
             resumed = bound.is_some();
-            if !meta.title.trim().is_empty() {
-                args.extend(["-n".into(), meta.title.trim().to_string()]);
+            let title = shell_safe_title(&meta.title);
+            if !title.is_empty() {
+                args.extend(["-n".into(), title]);
             }
             if !model.is_empty() {
                 args.extend(["--model".into(), model.clone()]);
@@ -493,6 +495,15 @@ pub fn adapter_args(adapter: &Adapter, input: &LaunchInput<'_>) -> (Vec<String>,
         }
     }
     (args, resumed)
+}
+
+/// A thread's title as the session name on a terminal's command line. Titles come from agents (auto-title) and
+/// from the conversation, and the wrapper line passes through cmd's or doskey's parser on Windows: quotes, `&`,
+/// `|`, redirections, `^`, `%`/`!` expansion and doskey's `$` codes become spaces.
+pub fn shell_safe_title(title: &str) -> String {
+    let cleaned: String =
+        title.chars().map(|c| if c.is_control() || matches!(c, '"' | '&' | '|' | '<' | '>' | '^' | '%' | '!' | '$' | '`') { ' ' } else { c }).collect();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The command the terminal defines for this adapter: `(wrapper, resumes)`.
@@ -607,6 +618,14 @@ mod tests {
         let (claude_args, claude_resumed) = adapter_args(&find(&s, "claude").unwrap(), &input(&m, &ctx, &s, &vault, &f));
         assert!(!claude_resumed);
         assert!(claude_args.join(" ").contains("--session-id"));
+    }
+
+    #[test]
+    fn a_title_reaches_the_shell_as_plain_text() {
+        assert_eq!(shell_safe_title("Fix \"login\" & run calc | x > y"), "Fix login run calc x y");
+        assert_eq!(shell_safe_title("%PATH% !x! $T ^&"), "PATH x T");
+        assert_eq!(shell_safe_title("Plain title: v2 (draft)"), "Plain title: v2 (draft)");
+        assert_eq!(shell_safe_title("a\r\nb"), "a b");
     }
 
     #[test]

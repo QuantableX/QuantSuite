@@ -438,6 +438,8 @@ pub fn pr_prompt(base: &str, head: &str, commits: &str, stat: &str, patch: &str,
 
 /// What a pull request is written from: commits, stat and patch against the base.
 fn pr_material(cwd: &Path, base: &str) -> Result<(String, String, String), String> {
+    // A branch name, never an option: `-x...HEAD` would be read by git as a flag.
+    crate::git::validate_branch(base)?;
     let range = format!("{base}...HEAD");
     let commits = git(cwd, &["log", "--no-merges", "-n", "50", "--format=- %s", &format!("{base}..HEAD")])?;
     if commits.trim().is_empty() {

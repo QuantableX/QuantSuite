@@ -31,6 +31,7 @@ pub mod tray;
 pub mod vault;
 pub mod gateway;
 pub mod movement;
+pub mod open;
 pub mod window;
 pub mod workspaces;
 

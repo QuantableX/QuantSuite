@@ -420,7 +420,7 @@ pub fn run_plan(cwd: &Path, plan: &Plan, retarget: &dyn Fn(i64, &str) -> Result<
             };
             let done = git(&tree.path, &["checkout", "--detach", "--quiet", &r.old_head]).and_then(|_| gitops::run("git", &tree.path, &["-c", "core.editor=true", "rebase", "--onto", &onto, &r.old_base], REBASE));
             if let Err(e) = done {
-                let files: Vec<String> = git(&tree.path, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default().lines().map(str::to_string).filter(|l| !l.is_empty()).collect();
+                let files: Vec<String> = git(&tree.path, &["diff", "--name-only", "-z", "--diff-filter=U"]).unwrap_or_default().split('\0').map(str::to_string).filter(|l| !l.is_empty()).collect();
                 let _ = git(&tree.path, &["rebase", "--abort"]);
                 results.push(StepResult { text: step.text.clone(), status: "failed".into(), detail: if files.is_empty() { e.clone() } else { format!("Conflict in {}", files.join(", ")) } });
                 let message = if files.is_empty() {
