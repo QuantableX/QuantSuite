@@ -7475,7 +7475,6 @@ dependencies = [
  "tauri-plugin",
  "tauri-plugin-qs",
  "tokio",
- "tower-http",
  "uuid",
  "zeroize",
 ]

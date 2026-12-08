@@ -1129,6 +1129,15 @@ pub(crate) fn approval_mode_for_card(app: &tauri::AppHandle, card: &KanbanCard) 
     settings::get_approval_mode_checked(app, board.settings_key())
 }
 
+/// `KanbanCard::ensure_agent_may_remove` with the card's board mode — the
+/// gate of the cancel / delete tools. The board's own delete command (the
+/// user) does not pass it. A board whose mode cannot be read (its workspace
+/// is no longer registered) counts as an approval board.
+fn ensure_agent_may_remove(app: &tauri::AppHandle, card: &KanbanCard, agent_id: Option<&str>, action: &str) -> Result<(), String> {
+    let approval_board = approval_mode_for_card(app, card).map_or(true, |mode| mode == settings::ApprovalMode::Approval);
+    card.ensure_agent_may_remove(agent_id, approval_board, action)
+}
+
 fn execute_kanban_tool(
     tool_name: &str,
     arguments: &Value,
@@ -1315,6 +1324,9 @@ fn execute_kanban_tool(
         }
         "delete_kanban_card" => {
             let card_id = get_required_string(arguments, "card_id")?;
+            let card = kanban_db.get_card(&card_id)?
+                .ok_or_else(|| format!("Card '{}' not found", card_id))?;
+            ensure_agent_may_remove(app, &card, arguments.get("agent_id").and_then(Value::as_str), "delete")?;
             let cleanup_note = delete_card_with_cleanup(app, kanban_db, &card_id)?;
             Ok(format!("Card deleted.{cleanup_note}"))
         }
@@ -1491,6 +1503,27 @@ fn execute_claim_card(
     Ok(lines.join("\n"))
 }
 
+/// Refuse to merge a card whose worktree holds uncommitted changes: the
+/// merge takes commits only, and the cleanup after it deletes the rest
+/// (`git worktree remove --force`). `retry` says what to do again.
+fn ensure_card_work_committed(card: &KanbanCard, retry: &str) -> Result<(), String> {
+    const SHOWN: usize = 20;
+    let Some(wt) = card.worktree_path.as_deref() else { return Ok(()) };
+    let files = crate::worktree::uncommitted(std::path::Path::new(wt))
+        .map_err(|e| format!("Could not read the state of the card's worktree at {wt}: {e}"))?;
+    if files.is_empty() {
+        return Ok(());
+    }
+    let more = files.len().saturating_sub(SHOWN);
+    let mut named = files.into_iter().take(SHOWN).collect::<Vec<_>>().join(", ");
+    if more > 0 {
+        named.push_str(&format!(" and {more} more"));
+    }
+    Err(format!(
+        "The card's worktree at {wt} has uncommitted changes: {named}. A merge takes commits only, and the cleanup after it would delete them. Commit them in the worktree (or discard them), then {retry}."
+    ))
+}
+
 /// Remove a card's worktree and say what happened. A folder that could not
 /// be deleted is reported in the reply, not swallowed — the card still
 /// completes, the user just learns what to delete by hand.
@@ -1557,6 +1590,8 @@ fn execute_complete_card(
 
     let before = kanban_db.get_card(&card_id)?.ok_or("Card not found")?;
     let approval_mode = approval_mode_for_card(app, &before)?;
+    // Both modes end in a merge of commits and the worktree's removal.
+    ensure_card_work_committed(&before, "call complete_kanban_card again")?;
     // Complete moves to review — does NOT merge (yet)
     let card = kanban_db.complete_card(&card_id, agent_id)?;
 
@@ -1668,6 +1703,7 @@ pub(crate) fn approve_card_from_ui(app: &tauri::AppHandle, kanban_db: &KanbanDb,
     if card.status != crate::kanban_db::CardStatus::AwaitingReview || card.column != KanbanColumn::Review || card.archived_at.is_some() {
         return Err("Only a card in Review can have its result approved.".into());
     }
+    ensure_card_work_committed(&card, "approve the result again")?;
 
     let project_folder = workspace_for_card(app, &card.workspace_id)?.path;
 
@@ -1710,10 +1746,16 @@ fn execute_cancel_card(
     kanban_db: &Arc<KanbanDb>,
 ) -> Result<String, String> {
     let card_id = get_required_string(arguments, "card_id")?;
+    let agent_id = arguments.get("agent_id").and_then(Value::as_str);
 
     // Get card info for cleanup
     let card = kanban_db.get_card(&card_id)?
         .ok_or_else(|| format!("Card '{}' not found", card_id))?;
+
+    // Every check before the git cleanup: it deletes the worktree and the
+    // branch, commits included.
+    card.ensure_cancellable()?;
+    ensure_agent_may_remove(app, &card, agent_id, "cancel")?;
 
     // Clean up git resources if they exist
     let cleanup_note = cleanup_card_git(app, &card);
@@ -1990,15 +2032,18 @@ async fn execute_codebase_tool(
             let search_mode = settings::get_effective_index_settings(app, ws.b36())
                 .search_mode(&search_mode, &ws.name)?;
 
+            // The free text goes last, after `--`: a query starting with
+            // `-` is no option of the CLI.
             let payload = indexing::run_cli(app, vec![
                 "search".into(),
-                query,
                 "--codebase".into(),
                 ws.b36().to_string(),
                 "--limit".into(),
                 limit.to_string(),
                 "--mode".into(),
                 search_mode,
+                "--".into(),
+                query,
             ])
             .await
             .map_err(|e| not_indexed_hint(&ws, e))?;
@@ -2013,9 +2058,10 @@ async fn execute_codebase_tool(
 
             let payload = indexing::run_cli(app, vec![
                 "lookup".into(),
-                symbol_name,
                 "--codebase".into(),
                 ws.b36().to_string(),
+                "--".into(),
+                symbol_name,
             ])
             .await
             .map_err(|e| not_indexed_hint(&ws, e))?;
@@ -3063,7 +3109,7 @@ pub async fn start_mcp_server(
     };
 
     let _tool_list_listener = listen_for_app_changes(&state.app, state.active_clients.clone());
-    let app = Router::new()
+    let mcp_routes = Router::new()
         .route("/sse", get(sse_handler))
         .route("/message", post(message_handler))
         .route(
@@ -3071,19 +3117,19 @@ pub async fn start_mcp_server(
                 get(mcp_get_handler)
                     .post(mcp_post_handler)
                     .delete(mcp_delete_handler),
-            )
-        .layer(tower_http::cors::CorsLayer::permissive())
+            );
+    let app = local_clients_only(mcp_routes, port)
         .with_state(state.clone())
-        // After the CORS layer on purpose: the memory hooks answer curl, and
-        // no browser may read the vault through them.
+        // The memory hooks and the agent status bring their own checks
+        // (`memory_hook::local_request` / `loopback_host`): the /progress
+        // page is opened in a browser, so it cannot sit behind the guard.
         .merge(crate::memory_hook::router(crate::memory_hook::HookState {
             app: state.app.clone(),
             server_enabled: state.server_enabled.clone(),
             log_store: state.log_store.clone(),
             port: state.port,
         }))
-        // Agent status (the /progress page, script reports, shell hooks):
-        // outside the CORS layer too — no other site reads or writes it.
+        // Agent status (the /progress page, script reports, shell hooks).
         .merge(crate::progress::router(state.port));
 
     let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{}", port))
@@ -3093,6 +3139,25 @@ pub async fn start_mcp_server(
     axum::serve(listener, app)
         .await
         .map_err(|e| format!("Server error: {}", e))
+}
+
+/// The MCP routes answer local MCP clients only — CLIs, editors and agent
+/// runtimes, which send no `Origin` — on a loopback `Host`: the rule of the
+/// memory hooks (`memory_hook::local_request`). Every browser request a web
+/// page makes carries an `Origin` (cross-site POSTs, `EventSource`,
+/// preflights), and DNS rebinding cannot fake the `Host`. With a permissive
+/// CORS layer here instead, any website open in the user's browser could
+/// call every tool: read the vault, rewrite AGENTS.md, run code.
+fn local_clients_only<S: Clone + Send + Sync + 'static>(routes: Router<S>, port: u16) -> Router<S> {
+    routes.route_layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| async move {
+            if crate::memory_hook::local_request(request.headers(), port) {
+                next.run(request).await
+            } else {
+                axum::http::StatusCode::FORBIDDEN.into_response()
+            }
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -3429,6 +3494,108 @@ mod tests {
         let listed = crate::git_helpers::list_worktrees(&repo).expect("list");
         assert_eq!(listed.len(), 1, "only the main checkout is left: {listed:?}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A card whose worktree holds uncommitted changes is not merged and
+    /// then removed: the merge takes commits only, and the cleanup after it
+    /// (`git worktree remove --force`) deleted the rest. The refusal names
+    /// the files; once they are committed the card passes.
+    #[test]
+    fn uncommitted_card_work_blocks_the_merge() {
+        let root = std::env::temp_dir().join(format!("qs-mcp-card-uncommitted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["symbolic-ref", "HEAD", "refs/heads/main"][..],
+            &["config", "user.name", "QuantMCP Test"][..],
+            &["config", "user.email", "mcp@example.invalid"][..],
+            &["config", "commit.gpgsign", "false"][..],
+        ] {
+            if git_ok(&root, args).is_err() {
+                eprintln!("skipped: no usable git here");
+                return;
+            }
+        }
+        std::fs::write(root.join("README.md"), "hello\n").unwrap();
+        git_ok(&root, &["add", "."]).unwrap();
+        git_ok(&root, &["commit", "-q", "-m", "init"]).unwrap();
+        let repo = root.to_str().unwrap().replace('\\', "/");
+        let branch = "agent/agent-1-0d1a2b3c".to_string();
+        let wt_path = format!("{repo}/.qs-worktrees/0d1a2b3c");
+        git_ok(&root, &["worktree", "add", "-b", &branch, &wt_path]).expect("worktree");
+        let wt = std::path::Path::new(&wt_path);
+
+        let card = KanbanCard {
+            id: "0d1a2b3c-test".into(),
+            workspace_id: "ws".into(),
+            title: "Claimed".into(),
+            description: String::new(),
+            column: KanbanColumn::Work,
+            order: 1,
+            priority: CardPriority::Medium,
+            status: crate::kanban_db::CardStatus::InProgress,
+            blocked_by: vec![],
+            created_at: 0,
+            updated_at: 0,
+            start_approved_at: None,
+            claimed_at: None,
+            completed_at: None,
+            merged_at: None,
+            agent_id: Some("agent-1".into()),
+            branch: Some(branch.clone()),
+            worktree_path: Some(wt_path.clone()),
+            archived_at: None,
+            test_commands: None,
+        };
+        ensure_card_work_committed(&card, "retry").expect("a clean worktree passes");
+
+        std::fs::write(wt.join("README.md"), "changed\n").unwrap();
+        std::fs::write(wt.join("new.txt"), "brand new\n").unwrap();
+        let err = ensure_card_work_committed(&card, "call complete_kanban_card again").unwrap_err();
+        assert!(err.contains("README.md") && err.contains("new.txt"), "names the files: {err}");
+        assert!(err.contains("call complete_kanban_card again"), "{err}");
+
+        git_ok(wt, &["add", "."]).unwrap();
+        git_ok(wt, &["commit", "-q", "-m", "the work"]).unwrap();
+        ensure_card_work_committed(&card, "retry").expect("committed work passes");
+        let gone = KanbanCard { worktree_path: Some(format!("{repo}/.qs-worktrees/gone")), ..card };
+        ensure_card_work_committed(&gone, "retry").expect("a worktree that is gone holds nothing");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The MCP routes answer native MCP clients — no `Origin`, a loopback
+    /// `Host` — and refuse web pages: a page's `Origin`, a CORS preflight, a
+    /// DNS-rebound `Host`. Regression: a permissive CORS layer let any
+    /// website open in the browser call every tool.
+    #[tokio::test]
+    async fn mcp_routes_answer_local_clients_and_no_web_page() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = local_clients_only(Router::new().route("/mcp", post(|| async { "tools" })), port);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let url = format!("http://127.0.0.1:{port}/mcp");
+        let client = reqwest::Client::new();
+
+        let native = client.post(&url).body("{}").send().await.unwrap();
+        assert_eq!(native.status(), 200);
+        assert_eq!(native.text().await.unwrap(), "tools");
+        let by_name = client.post(&url).header("host", format!("localhost:{port}")).send().await.unwrap();
+        assert_eq!(by_name.status(), 200, "the URL the client snippets use");
+
+        let page = client.post(&url).header("origin", "https://evil.example").body("{}").send().await.unwrap();
+        assert_eq!(page.status(), 403);
+        let preflight = client
+            .request(reqwest::Method::OPTIONS, &url)
+            .header("origin", "https://evil.example")
+            .header("access-control-request-method", "POST")
+            .send()
+            .await
+            .unwrap();
+        assert!(!preflight.status().is_success(), "{}", preflight.status());
+        assert!(preflight.headers().get("access-control-allow-origin").is_none());
+        let rebound = client.post(&url).header("host", format!("evil.example:{port}")).send().await.unwrap();
+        assert_eq!(rebound.status(), 403);
     }
 
     /// The default global AGENTS.md is the brief every agent gets: it has to

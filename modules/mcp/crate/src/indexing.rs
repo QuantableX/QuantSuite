@@ -389,7 +389,13 @@ pub struct IndexCodebaseResult {
 enum EmbeddingRequest { None, Optional, Required }
 
 fn cli_option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
-    // Positional search text may itself equal "--mode"; skip it.
+    // Free text after `--` (a search query, a symbol) may itself equal
+    // "--mode"; nothing past it is an option. Without `--`, a positional
+    // right after the command is skipped for the same reason.
+    if let Some(end) = args.iter().position(|a| a == "--") {
+        return args.get(1..end).unwrap_or_default().windows(2)
+            .find(|pair| pair[0] == name).map(|pair| pair[1].as_str());
+    }
     let skip = if matches!(args.first().map(String::as_str), Some("index" | "search" | "lookup")) { 2 } else { 1 };
     args.get(skip..).unwrap_or_default().windows(2)
         .find(|pair| pair[0] == name).map(|pair| pair[1].as_str())
@@ -492,5 +498,20 @@ mod tests {
         assert_eq!(request(&["search", "term", "--mode", "auto"], "both"), EmbeddingRequest::None);
         assert_eq!(request(&["search", "term", "--mode", "auto"], "semantic"), EmbeddingRequest::Optional);
         assert_eq!(request(&["lookup", "term", "--codebase", "id"], "semantic"), EmbeddingRequest::None);
+        // What search_code / lookup_symbol send: options first, the free
+        // text after `--`, where it is no option even when it looks like one.
+        assert_eq!(request(&["search", "--codebase", "id", "--mode", "semantic", "--", "--mode"], "both"), EmbeddingRequest::Required);
+        assert_eq!(request(&["search", "--codebase", "id", "--mode", "auto", "--", "--mode", "semantic"], "semantic"), EmbeddingRequest::Optional);
+        assert_eq!(request(&["lookup", "--codebase", "id", "--", "-term"], "semantic"), EmbeddingRequest::None);
+    }
+
+    #[test]
+    fn options_are_read_before_the_free_text_only() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let search = args(&["search", "--codebase", "abc", "--limit", "5", "--mode", "auto", "--", "--codebase"]);
+        assert_eq!(cli_option(&search, "--codebase"), Some("abc"));
+        assert_eq!(cli_option(&search, "--mode"), Some("auto"));
+        assert_eq!(cli_option(&args(&["lookup", "--codebase", "abc", "--", "-x"]), "--codebase"), Some("abc"));
+        assert_eq!(cli_option(&args(&["search", "--codebase", "--", "x"]), "--codebase"), None);
     }
 }

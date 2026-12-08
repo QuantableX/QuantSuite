@@ -383,9 +383,10 @@ pub fn kanban_tools() -> Vec<CodebaseIndexToolInfo> {
         },
         CodebaseIndexToolInfo {
             name: "delete_kanban_card".into(),
-            description: "Delete a kanban card.".into(),
+            description: "Delete a kanban card — only when the user asked for it. A claimed card's worktree and branch are deleted with it, so only the agent that claimed it can delete it (pass agent_id). On an approval board, cards in Review or Done are the user's to delete.".into(),
             parameters: vec![
                 CodebaseIndexToolParam { name: "card_id".into(), param_type: "string".into(), description: "The UUID of the card to delete.".into(), required: true, default_value: None },
+                CodebaseIndexToolParam { name: "agent_id".into(), param_type: "string".into(), description: "Your agent id — required for a claimed card, which only its claiming agent can delete.".into(), required: false, default_value: None },
             ],
         },
         CodebaseIndexToolInfo {
@@ -422,9 +423,10 @@ pub fn kanban_tools() -> Vec<CodebaseIndexToolInfo> {
         },
         CodebaseIndexToolInfo {
             name: "cancel_kanban_card".into(),
-            description: "Cancel a kanban card. Removes the worktree and branch if they exist, and marks the card as cancelled.".into(),
+            description: "Cancel a kanban card. Removes the worktree and branch if they exist, and marks the card as cancelled. A claimed card can only be cancelled by the agent that claimed it (pass agent_id); on an approval board, cards in Review or Done are the user's decision.".into(),
             parameters: vec![
                 CodebaseIndexToolParam { name: "card_id".into(), param_type: "string".into(), description: "The UUID of the card to cancel.".into(), required: true, default_value: None },
+                CodebaseIndexToolParam { name: "agent_id".into(), param_type: "string".into(), description: "Your agent id — required for a claimed card, which only its claiming agent can cancel.".into(), required: false, default_value: None },
             ],
         },
         CodebaseIndexToolInfo {
