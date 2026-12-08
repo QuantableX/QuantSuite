@@ -858,8 +858,8 @@ pub fn attempt(app: &AppHandle<Wry>, system_id: &str, close: NaiveDate) -> Resul
     if qs_core::server::executors_allowed().is_err() {
         return Ok(None);
     }
-    if let Some(fund_id) = system_id.strip_prefix(FUND_PREFIX) {
-        return attempt_fund(app, system_id, fund_id, close);
+    if system_id.starts_with(FUND_PREFIX) {
+        return attempt_fund(app, system_id, close);
     }
     let state = app.state::<AppState>();
     let row = {
@@ -1034,32 +1034,66 @@ fn booked(conn: &Connection, exchange_id: &str, asset: &str) -> Result<f64, Stri
     .map_err(|e| e.to_string())
 }
 
-/// One attempt at a fund's day: every member's decision, then `execution::fund::run_day`.
-fn attempt_fund(app: &AppHandle<Wry>, row_id: &str, fund_id: &str, close: NaiveDate) -> Result<Option<RunRecord>, String> {
-    use crate::execution::fund::{self as fund_exec, FundDay, SliceDay, MIN_MOVE};
+/// Batches running right now (account · run time · mode): one attempt runs a batch, the others wait for it.
+fn batches_in_flight() -> &'static Mutex<HashSet<String>> {
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// One fund of a batch, decided and planned.
+struct FundPrep {
+    row_id: String,
+    fund_id: String,
+    name: String,
+    fund: Value,
+    members: Vec<String>,
+    slices: Vec<crate::execution::fund::SliceDay>,
+    split_day: bool,
+    first: bool,
+    notes: Vec<String>,
+}
+
+/// One attempt at a fund's day. Every fund on the same account with the same run time and mode runs with it as
+/// one batch (`execution::fund::run_batch`): their trades are netted, only the difference reaches the venue.
+fn attempt_fund(app: &AppHandle<Wry>, row_id: &str, close: NaiveDate) -> Result<Option<RunRecord>, String> {
+    use crate::execution::fund::{self as fund_exec, Batch, FundInput, SliceDay, CASH, MIN_MOVE};
     let state = app.state::<AppState>();
-    let row = {
+    let store = SqliteStore { conn: &state.db };
+    let (row, rows) = {
         let db = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
-        load_row(&db, row_id)?
+        (load_row(&db, row_id)?, active_rows(&db)?)
     };
     let Some(row) = row.filter(|r| r.settings.mode != ExecMode::Off) else { return Ok(None) };
     let settings = row.settings.clone();
-    if settings.market_type() != MarketType::Spot {
-        return Err("A fund trades on spot.".into());
+    let exchange_id = settings.exchange_id.clone().ok_or("no account chosen")?;
+    let day_id = |row: &str| run_id(row, close);
+    if let Some(done) = store.load_run(&day_id(row_id))?.filter(|r| r.status.is_final()) {
+        return Ok(Some(done));
     }
-    let fund = qs_mod_systems::signals::fund(app, fund_id)?;
-    let members = fund_members(app, &fund);
-    if members.is_empty() {
-        return Err("This fund has no systems left.".into());
+    // The batch: every fund with Execution on this account, at this run time, in this mode.
+    let batch_rows: Vec<ManualRow> = rows
+        .into_iter()
+        .filter(|r| {
+            r.system_id.starts_with(FUND_PREFIX)
+                && r.settings.exchange_id.as_deref() == Some(exchange_id.as_str())
+                && r.settings.run_time == settings.run_time
+                && r.settings.mode == settings.mode
+        })
+        .collect();
+    let key = format!("{exchange_id}|{}|{:?}", settings.run_time, settings.mode);
+    if !batches_in_flight().lock().map_err(|_| "batch lock poisoned")?.insert(key.clone()) {
+        return Ok(None);
     }
-    {
-        let db = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
-        let alone = members_trading_alone(&db, &members)?;
-        if !alone.is_empty() {
-            return Err(format!("{} trade(s) on their own: set their Execution to Off, or take them out of the fund", alone.join(", ")));
+    struct Release(String);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            if let Ok(mut set) = batches_in_flight().lock() {
+                set.remove(&self.0);
+            }
         }
     }
-    let exchange_id = settings.exchange_id.clone().ok_or("no account chosen")?;
+    let _release = Release(key);
+
     let (provider, testnet) = {
         let db = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
         exchange_provider(&db, &exchange_id)?
@@ -1070,100 +1104,263 @@ fn attempt_fund(app: &AppHandle<Wry>, row_id: &str, fund_id: &str, close: NaiveD
     let public = crate::venues::public(&provider, testnet, MarketType::Spot)?;
     let venue_market = VenueMarket { provider: &provider, testnet, market: MarketType::Spot, quote };
     let window = window_end(close, rt, settings.retry_hours);
-    let started_at = crate::execution::engine::now_rfc3339();
+    let names: HashMap<String, String> = qs_mod_systems::signals::systems(app).into_iter().collect();
 
-    let mut slices = Vec::new();
+    // Every fund's decisions. A fund that cannot run gets a day record of its own and stays out of the batch.
+    let mut preps: Vec<FundPrep> = Vec::new();
     let mut prices = BTreeMap::new();
-    let mut notes = Vec::new();
-    for m in &members {
-        let Some(d) = decide(app, m, &fund_exec::slice_owner(fund_id, m), close, window, &venue_market, public.as_ref())? else {
-            return Ok(None);
+    let fail = |r: &ManualRow, status: RunStatus, why: String| -> Result<(), String> {
+        let record = RunRecord {
+            id: day_id(&r.system_id),
+            owner: owner(&r.system_id),
+            exchange_id: exchange_id.clone(),
+            mode: if live { "live" } else { "paper" }.into(),
+            close_date: Some(close.to_string()),
+            status,
+            target: Target::Flat,
+            quote: quote.into(),
+            signal: json!({}),
+            reference_prices: BTreeMap::new(),
+            route: None,
+            guards: Vec::new(),
+            holdings_before: None,
+            holdings_after: None,
+            dust: Vec::new(),
+            planned: None,
+            notes: Vec::new(),
+            errors: vec![why],
+            cost: 0.0,
+            fees: 0.0,
+            started_at: crate::execution::engine::now_rfc3339(),
+            finished_at: Some(crate::execution::engine::now_rfc3339()),
+            timings: BTreeMap::new(),
         };
-        prices.extend(d.reference_prices);
-        notes.extend(d.notes.iter().map(|n| format!("{m}: {n}")));
-        slices.push(SliceDay { member: m.clone(), target: d.target, data_fresh: d.fresh.is_ok(), signal: d.signal });
+        store.save_run(&record)
+    };
+    for r in &batch_rows {
+        let Some(fid) = r.system_id.strip_prefix(FUND_PREFIX) else { continue };
+        if store.load_run(&day_id(&r.system_id))?.is_some_and(|d| d.status.is_final()) {
+            continue;
+        }
+        if live && !r.armed {
+            fail(r, RunStatus::GuardStopped, "not armed: Live funds trade once armed".into())?;
+            continue;
+        }
+        let fund = match qs_mod_systems::signals::fund(app, fid) {
+            Ok(f) => f,
+            Err(e) => {
+                fail(r, RunStatus::Failed, e)?;
+                continue;
+            }
+        };
+        let members = fund_members(app, &fund);
+        let alone = {
+            let db = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
+            members_trading_alone(&db, &members)?
+        };
+        if members.is_empty() || !alone.is_empty() {
+            let why = if members.is_empty() {
+                "this fund has no systems left".to_string()
+            } else {
+                format!("{} trade(s) on their own: set their Execution to Off, or take them out of the fund", alone.join(", "))
+            };
+            fail(r, RunStatus::GuardStopped, why)?;
+            continue;
+        }
+        let mut slices = Vec::new();
+        let mut notes = Vec::new();
+        for m in &members {
+            let Some(d) = decide(app, m, &fund_exec::slice_owner(fid, m), close, window, &venue_market, public.as_ref())? else {
+                // One system waits for its data: the whole batch waits, so it stays one netted run.
+                return Ok(None);
+            };
+            prices.extend(d.reference_prices);
+            let label = names.get(m).cloned().unwrap_or_else(|| m.clone());
+            notes.extend(d.notes.iter().map(|n| format!("{label}: {n}")));
+            if let Err(why) = &d.fresh {
+                notes.push(format!("{label}: {why}"));
+            }
+            slices.push(SliceDay { member: m.clone(), label, target: d.target, data_fresh: d.fresh.is_ok() });
+        }
+        let books_empty = members.iter().map(String::as_str).chain([CASH]).all(|m| {
+            store.holdings(&fund_exec::slice_owner(fid, m), &exchange_id).map(|h| h.is_empty()).unwrap_or(false)
+        });
+        let previous = {
+            let db = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
+            exec_store::previous_run(&db, &owner(&r.system_id), &close.to_string())?
+        };
+        let rule = fund.get("rebalance").and_then(Value::as_str).unwrap_or("monthly");
+        let split_day = books_empty
+            || match previous.as_ref().and_then(|p| p.close_date.as_deref()).and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()) {
+                Some(before) => fund_rebalances(rule, before, close),
+                None => true,
+            };
+        let name = fund.get("name").and_then(Value::as_str).unwrap_or(fid).to_string();
+        preps.push(FundPrep { row_id: r.system_id.clone(), fund_id: fid.to_string(), name, fund, members, slices, split_day, first: books_empty, notes });
     }
-    let store = SqliteStore { conn: &state.db };
-    // A coin a slice still holds but no system scored today is valued at the venue's mid.
-    for m in members.iter().map(String::as_str).chain([fund_exec::CASH]) {
-        for asset in store.holdings(&fund_exec::slice_owner(fund_id, m), &exchange_id)?.into_keys() {
-            if !prices.contains_key(&asset) && !asset.eq_ignore_ascii_case(quote) {
-                if let Some(mid) = public.instrument(&format!("{asset}/{quote}")).and_then(|i| public.order_book(&i)).ok().and_then(|b| b.mid()) {
-                    prices.insert(asset, mid);
+    if preps.is_empty() {
+        return Ok(store.load_run(&day_id(row_id))?);
+    }
+
+    // Coins a slice still holds but no system scored today: the venue's mid.
+    for p in &preps {
+        for m in p.members.iter().map(String::as_str).chain([CASH]) {
+            for asset in store.holdings(&fund_exec::slice_owner(&p.fund_id, m), &exchange_id)?.into_keys() {
+                if !prices.contains_key(&asset) && !asset.eq_ignore_ascii_case(quote) {
+                    if let Some(mid) = public.instrument(&format!("{asset}/{quote}")).and_then(|i| public.order_book(&i)).ok().and_then(|b| b.mid()) {
+                        prices.insert(asset, mid);
+                    }
                 }
             }
         }
     }
     let account = if live { Some(live_venue(&state, &exchange_id, MarketType::Spot, 1.0)?) } else { None };
+    let mut batch_notes = Vec::new();
     if let (true, Some(venue)) = (testnet, account.as_deref()) {
-        testnet_prices(venue, &mut prices, quote, &mut notes);
+        testnet_prices(venue, &mut prices, quote, &mut batch_notes);
     }
-    let previous = {
-        let db = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
-        exec_store::previous_run(&db, &owner(row_id), &close.to_string())?
-    };
-    let rule = fund.get("rebalance").and_then(Value::as_str).unwrap_or("monthly");
-    let split_day = match previous.as_ref().and_then(|r| r.close_date.as_deref()).and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()) {
-        Some(before) => fund_rebalances(rule, before, close),
-        None => true,
-    };
-    // New money on the live account: its free cash above what every owner's books hold.
-    let deposit = match account.as_deref() {
+    let amount = |p: &FundPrep| p.fund.get("amount").and_then(Value::as_f64).unwrap_or(0.0);
+    // New money on a live account: its free cash above every owner's books and the starting funds' amounts,
+    // split between the funds by their planned monthly deposits (by value when none plans one).
+    let deposits: BTreeMap<String, f64> = match account.as_deref() {
         Some(venue) => {
             let free = free_balance(&venue.balances()?, quote);
-            // The store takes the database lock itself: ask it before locking here.
-            let first = members.iter().map(String::as_str).chain([fund_exec::CASH]).all(|m| {
-                store.holdings(&fund_exec::slice_owner(fund_id, m), &exchange_id).map(|h| h.is_empty()).unwrap_or(false)
-            });
             let books = {
                 let db = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
                 booked(&db, &exchange_id, quote)?
             };
-            // On the very first run the fund's amount is its own money, not a deposit.
-            let capital = if first { fund.get("amount").and_then(Value::as_f64).unwrap_or(0.0) } else { 0.0 };
-            (free - books - capital).max(0.0)
+            let starting: f64 = preps.iter().filter(|p| p.first).map(amount).sum();
+            let new_cash = free - books - starting;
+            if new_cash >= MIN_MOVE {
+                let funds: Vec<(String, f64, f64)> = preps
+                    .iter()
+                    .filter(|p| !p.first)
+                    .map(|p| {
+                        let mut missing = Vec::new();
+                        let value: f64 = p
+                            .members
+                            .iter()
+                            .map(String::as_str)
+                            .chain([CASH])
+                            .map(|m| {
+                                let h = store.holdings(&fund_exec::slice_owner(&p.fund_id, m), &exchange_id).unwrap_or_default();
+                                fund_exec::book_value(&h, &prices, quote, &mut missing)
+                            })
+                            .sum();
+                        (p.fund_id.clone(), p.fund.get("monthlyDeposit").and_then(Value::as_f64).unwrap_or(0.0), value)
+                    })
+                    .collect();
+                if funds.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    fund_exec::share_deposit(new_cash, &funds)
+                }
+            } else {
+                BTreeMap::new()
+            }
         }
-        None => 0.0,
+        None => BTreeMap::new(),
     };
-    let split = if split_day || deposit >= MIN_MOVE { Some(method_split(app, fund_id, &fund, &members)?) } else { None };
-    let day = FundDay {
-        fund_id: fund_id.to_string(),
-        close: close.to_string(),
+
+    // Every fund's plan, then one pooled run for all of them.
+    let mut slices = Vec::new();
+    let mut fund_notes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut extras: BTreeMap<String, Value> = BTreeMap::new();
+    let mut planned_ok: Vec<&FundPrep> = Vec::new();
+    for p in &preps {
+        let deposit = deposits.get(&p.fund_id).copied().unwrap_or(0.0);
+        let split = if p.split_day || p.first || deposit >= MIN_MOVE {
+            match method_split(app, &p.fund_id, &p.fund, &p.members) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    let r = batch_rows.iter().find(|r| r.system_id == p.row_id).expect("a prep comes from a row");
+                    fail(r, RunStatus::Failed, format!("the method's split: {e}"))?;
+                    continue;
+                }
+            }
+        } else {
+            None
+        };
+        let input = FundInput {
+            fund_id: p.fund_id.clone(),
+            label: p.name.clone(),
+            slices: p.slices.clone(),
+            split: split.clone(),
+            split_day: p.split_day,
+            capital: amount(p),
+            deposit,
+        };
+        let books: BTreeMap<String, Holdings> = p
+            .members
+            .iter()
+            .map(String::as_str)
+            .chain([CASH])
+            .map(|m| Ok((m.to_string(), store.holdings(&fund_exec::slice_owner(&p.fund_id, m), &exchange_id)?)))
+            .collect::<Result<_, String>>()?;
+        let (plan, notes) = fund_exec::plan_fund(&books, &input, &prices, quote)?;
+        slices.extend(plan);
+        let mut all = p.notes.clone();
+        all.extend(notes);
+        fund_notes.insert(p.fund_id.clone(), all);
+        extras.insert(p.fund_id.clone(), json!({ "splitDay": p.split_day, "split": split, "deposit": deposit }));
+        planned_ok.push(p);
+    }
+    if planned_ok.is_empty() {
+        return Ok(store.load_run(&day_id(row_id))?);
+    }
+    let batch = Batch {
+        run_id: fund_exec::pool_run_id(&exchange_id, &settings.run_time, &close.to_string()),
         exchange_id: exchange_id.clone(),
         mode: if live { Mode::Live } else { Mode::Paper },
         quote: quote.to_string(),
-        armed: row.armed,
-        slices,
-        split,
-        split_day,
-        capital: fund.get("amount").and_then(Value::as_f64).unwrap_or(0.0),
-        deposit,
+        close: close.to_string(),
+        armed: !live || planned_ok.iter().all(|p| batch_rows.iter().any(|r| r.system_id == p.row_id && r.armed)),
+        // A slice without fresh data keeps what it holds (plan_fund); the others trade.
+        data_fresh: true,
         prices,
+        slices,
+        signal: json!({ "funds": planned_ok.iter().map(|p| json!({ "id": p.fund_id, "name": p.name })).collect::<Vec<_>>() }),
     };
     let engine = run_engine(&state, &settings);
     let outcome = match &account {
-        Some(venue) => fund_exec::run_day(&engine, &store, venue.as_ref(), &day)?,
+        Some(venue) => fund_exec::run_batch(&engine, &store, venue.as_ref(), &batch)?,
         None => {
-            // Paper: one paper account for the whole fund, like the live one.
+            // Paper: one paper account per batch, like the shared live one. A fund's own paper account from
+            // v1.1.19 moves into it; a starting fund puts its amount in.
             let paper = PaperVenue::new(
                 public.as_ref(),
                 &state.db,
-                &owner(row_id),
+                &fund_exec::pool_owner(&exchange_id),
                 &exchange_id,
                 settings.paper_fee_pct / 100.0,
                 settings.paper_slippage_pct / 100.0,
             );
-            paper.fund_if_empty(quote, day.capital)?;
-            fund_exec::run_day(&engine, &store, &paper, &day)?
+            if store.load_run(&batch.run_id)?.is_none() {
+                for p in &planned_ok {
+                    paper.absorb(&owner(&p.row_id))?;
+                    if p.first {
+                        paper.deposit(quote, amount(p))?;
+                    }
+                }
+            }
+            fund_exec::run_batch(&engine, &store, &paper, &batch)?
         }
     };
-    let mut record = fund_exec::day_record(&run_id(row_id, close), &owner(row_id), &day, &outcome, started_at);
-    record.notes.splice(0..0, notes);
-    if day.mode == Mode::Paper {
-        record.notes.push("paper: new money is not simulated; the fund's amount is the paper account".into());
+    let mut mine = None;
+    for p in &planned_ok {
+        let mut notes = batch_notes.clone();
+        notes.extend(fund_notes.remove(&p.fund_id).unwrap_or_default());
+        if !live {
+            notes.push("paper: new money is not simulated; the funds' amounts are the paper account".into());
+        }
+        let extra = extras.remove(&p.fund_id).unwrap_or(Value::Null);
+        let record = fund_exec::day_record(&day_id(&p.row_id), &owner(&p.row_id), &p.fund_id, &batch, &outcome, extra, notes);
+        store.save_run(&record)?;
+        if p.row_id == row_id {
+            mine = Some(record);
+        }
     }
-    store.save_run(&record)?;
-    Ok(Some(record))
+    Ok(mine.or(store.load_run(&day_id(row_id))?))
 }
 
 /// A row's name for messages: the system's, or the fund's.
@@ -1680,11 +1877,9 @@ pub(crate) fn manual_execution_runs(
         .filter_map(|id| store.load_run(&id).ok().flatten())
         .map(|run| {
             let mut orders = store.orders(&run.id).unwrap_or_default();
-            // A fund day's orders are its slices' runs' (execution::fund).
-            for slice in run.signal.get("slices").and_then(Value::as_array).into_iter().flatten() {
-                if let Some(id) = slice.get("runId").and_then(Value::as_str) {
-                    orders.extend(store.orders(id).unwrap_or_default());
-                }
+            // A fund day's orders are its batch's pooled run's, shared with the other funds in it (execution::fund).
+            if let Some(id) = run.signal.get("poolRunId").and_then(Value::as_str) {
+                orders.extend(store.orders(id).unwrap_or_default());
             }
             let summary = summary(&system_id, &run, &orders);
             Ok(RunView { run, orders, summary })

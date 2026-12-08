@@ -130,8 +130,20 @@ pub(crate) fn now_rfc3339() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
+/// A run's part of its client order ids: 12 characters of a stable hash of
+/// the whole run id (FNV-1a), so every run has ids of its own and a resumed
+/// run makes the same ones again. The first 12 letters and digits of the run
+/// id were used before (card 7ff3a616): "manuallces20" on every day of a
+/// year, and the same on every day for a long system id, so a day's orders
+/// overwrote an earlier day's in the store and a resumed run could not find
+/// what it had sent.
 fn compact(run_id: &str) -> String {
-    run_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(12).collect()
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in run_id.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{:012x}", hash & 0xffff_ffff_ffff)
 }
 
 /// The fill applied to holdings: what left and what came in.
@@ -1185,5 +1197,26 @@ impl Exec<'_> {
         }) {
             self.rec.errors.push(format!("journal: {e}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod client_id_tests {
+    use super::compact;
+
+    #[test]
+    fn every_run_has_client_ids_of_its_own() {
+        // The same system on two days, a long system id on two days, a fund's batch on two days.
+        for (a, b) in [
+            ("manual-lces-2026-12-01", "manual-lces-2026-12-02"),
+            ("manual-6f1c2a9e-1d2b-4c3d-8e4f-123456789abc-2026-12-01", "manual-6f1c2a9e-1d2b-4c3d-8e4f-123456789abc-2026-12-02"),
+            ("manual-pool:acct:0015-2026-12-01", "manual-pool:acct:0015-2026-12-02"),
+        ] {
+            assert_ne!(compact(a), compact(b), "{a} / {b}");
+        }
+        // Stable: a resumed run makes the same ids, on every machine and build.
+        assert_eq!(compact("manual-lces-2026-12-01"), compact("manual-lces-2026-12-01"));
+        assert_eq!(compact("manual-lces-2026-12-01").len(), 12);
+        assert!(compact("x").chars().all(|c| c.is_ascii_hexdigit()));
     }
 }
