@@ -1,35 +1,35 @@
-//! A fund trades its systems on one account (card f338e314).
+//! Funds trade their systems on shared accounts, netted (cards f338e314,
+//! 7ff3a616).
 //!
-//! Every system's slice of the fund is an owner of its own on the account,
-//! `fund:<fund>:<system>`, with its own books: each slice trades exactly what
-//! its system trades, so the fund follows its backtest, where every member
-//! pays its own fills. The fund's own cash (a split under 100 %) is one more
-//! book, `fund:<fund>:cash`, that never trades.
+//! Every system's slice of a fund is an owner of its own on the account,
+//! `fund:<fund>:<system>`, with its own books; the fund's own cash (a split
+//! under 100 %) is one more book, `fund:<fund>:cash`, that never trades.
 //!
-//! A day (`run_day`) is three steps on the same account, one engine run per
-//! slice and close (so a retry resumes and a finished slice is never run
-//! again):
-//! 1. On a split day (the first run, or the fund's rebalance day) every slice
-//!    above its share of the fund trades to its system's target scaled down to
-//!    that share; the money it frees stays as cash in its books.
-//! 2. That cash moves in the books to the slices below their share. No order:
-//!    it is the same account.
-//! 3. Every other slice trades to its system's target with all of its money.
+//! Every fund on an account with the same run time and mode runs as one
+//! batch (`run_batch`): the slices' books are added into one pool owner,
+//! `pool:<exchange>`, the pool gets the sum of what every slice wants to hold
+//! after the day, and the engine trades once, only the difference. One
+//! slice going SOL -> cash while another goes cash -> SOL sends no order.
+//! `allocate` then hands the result back to the books: what cancels out
+//! between slices changes hands at the day's reference price, free; the
+//! slices on the net side share what really filled and pay its fills and
+//! fees. The books always add up to what the pool holds.
 //!
-//! New money on the account (a deposit) is booked to the slices before that,
-//! split like the method splits the day. Pure apart from the engine calls,
-//! so it is tested with the mock venue.
+//! The fund backtests stay as they are (every system pays its own fills):
+//! live is at most as expensive. Pure apart from the engine call, so it is
+//! tested with the mock venue.
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::engine::{Engine, RunRequest};
-use super::store::{Holdings, PortfolioTarget, RunRecord, RunStatus, RunStore, Target};
-use super::venue::ExecutionVenue;
+use super::engine::{apply_fill, Engine, RunRequest};
+use super::store::{Holdings, OrderRecord, PortfolioTarget, RunRecord, RunStore, Target};
+use super::venue::{ExecutionVenue, Side};
 use crate::runtime::Mode;
 
-/// The book of the fund's own cash.
+/// The book of a fund's own cash.
 pub const CASH: &str = "cash";
 /// Book entries below this (in the quote) are rounding, not money to move.
 pub const MIN_MOVE: f64 = 1.0;
@@ -38,49 +38,13 @@ pub fn slice_owner(fund_id: &str, member: &str) -> String {
     format!("fund:{fund_id}:{member}")
 }
 
-pub fn slice_run_id(fund_id: &str, member: &str, close: &str) -> String {
-    format!("manual-fund:{fund_id}:{member}-{close}")
+pub fn pool_owner(exchange_id: &str) -> String {
+    format!("pool:{exchange_id}")
 }
 
-/// One system's day inside the fund: its own target from its live signal.
-#[derive(Debug, Clone)]
-pub struct SliceDay {
-    pub member: String,
-    pub target: Target,
-    pub data_fresh: bool,
-    pub signal: Value,
-}
-
-#[derive(Debug, Clone)]
-pub struct FundDay {
-    pub fund_id: String,
-    pub close: String,
-    pub exchange_id: String,
-    pub mode: Mode,
-    pub quote: String,
-    pub armed: bool,
-    pub slices: Vec<SliceDay>,
-    /// Member → share of the fund the method gives it today. Needed on a split
-    /// day and for a deposit; what is left of 1 is the fund's own cash.
-    pub split: Option<BTreeMap<String, f64>>,
-    /// A split day: the first run, or the fund's rebalance day.
-    pub split_day: bool,
-    /// The fund's amount, booked on the very first run.
-    pub capital: f64,
-    /// New money found on the account, booked by `split` before trading.
-    pub deposit: f64,
-    /// Every asset the books may hold, in the quote (the quote itself is 1).
-    pub prices: BTreeMap<String, f64>,
-}
-
-#[derive(Debug)]
-pub struct FundOutcome {
-    pub status: RunStatus,
-    pub slices: Vec<(String, RunRecord)>,
-    pub notes: Vec<String>,
-    /// The books before anything moved, and after the day, per member.
-    pub before: BTreeMap<String, Holdings>,
-    pub after: BTreeMap<String, Holdings>,
+/// One pooled run per account, run time and close.
+pub fn pool_run_id(exchange_id: &str, run_time: &str, close: &str) -> String {
+    format!("manual-pool:{exchange_id}:{}-{close}", run_time.replace(':', ""))
 }
 
 /// What a book is worth at `prices`; an asset without a price counts 0 and is named in `missing`.
@@ -104,29 +68,6 @@ pub fn book_value(holdings: &Holdings, prices: &BTreeMap<String, f64>, quote: &s
         .sum()
 }
 
-/// A slice's target when it keeps only `keep` (0..1) of its money: the rest
-/// stays as cash in its books, to be moved to the slices below their share.
-pub fn scale_target(target: &Target, keep: f64, quote: &str) -> Target {
-    let keep = keep.clamp(0.0, 1.0);
-    let mut weights: BTreeMap<String, f64> = match target {
-        Target::Hold(asset) => [(asset.clone(), keep)].into_iter().collect(),
-        Target::Portfolio(p) => p
-            .weights
-            .iter()
-            .filter(|(a, _)| !a.eq_ignore_ascii_case(quote))
-            .map(|(a, w)| (a.clone(), w * keep))
-            .collect(),
-        // Flat (and a perp short, which a fund never trades) holds cash anyway.
-        _ => BTreeMap::new(),
-    };
-    if weights.is_empty() {
-        return Target::Flat;
-    }
-    let invested: f64 = weights.values().sum();
-    weights.insert(quote.to_string(), (1.0 - invested).max(0.0));
-    Target::Portfolio(PortfolioTarget { weights, rebalance: true })
-}
-
 /// Money per member by `split` (missing members get nothing; the rest is the fund's cash, under `CASH`).
 pub fn by_split(amount: f64, split: &BTreeMap<String, f64>) -> BTreeMap<String, f64> {
     let mut out: BTreeMap<String, f64> = split.iter().map(|(m, s)| (m.clone(), amount * s.max(0.0))).collect();
@@ -135,224 +76,429 @@ pub fn by_split(amount: f64, split: &BTreeMap<String, f64>) -> BTreeMap<String, 
     out
 }
 
-/// Cash moves of a split day: from the books above their target (`spare` = what each can give, its cash) to the
-/// books below it, in proportion to what each is short. Returns member → change of its cash.
-pub fn transfers(spare: &BTreeMap<String, f64>, short: &BTreeMap<String, f64>) -> BTreeMap<String, f64> {
-    let give: f64 = spare.values().filter(|v| **v > 0.0).sum();
-    let need: f64 = short.values().filter(|v| **v > 0.0).sum();
-    let moved = give.min(need);
-    let mut out = BTreeMap::new();
-    if moved < MIN_MOVE {
-        return out;
+pub fn add_to(h: &mut Holdings, asset: &str, delta: f64) {
+    let entry = h.entry(asset.to_string()).or_insert(0.0);
+    *entry += delta;
+    if entry.abs() < 1e-12 {
+        h.remove(asset);
     }
-    for (m, v) in spare.iter().filter(|(_, v)| **v > 0.0) {
-        *out.entry(m.clone()).or_insert(0.0) -= moved * v / give;
+}
+
+/// What a slice wants to hold after the day: `value` spread by its target at `prices`. A portfolio that only drifts
+/// (`rebalance: false`) keeps its book; an asset without a price is kept as it is.
+pub fn wanted(book: &Holdings, value: f64, target: &Target, prices: &BTreeMap<String, f64>, quote: &str) -> Holdings {
+    let weights: BTreeMap<String, f64> = match target {
+        Target::Hold(asset) => [(asset.clone(), 1.0)].into_iter().collect(),
+        Target::Portfolio(p) if p.rebalance => p.weights.clone(),
+        Target::Portfolio(_) => return book.clone(),
+        // Flat, and a short a fund never trades on spot: cash.
+        _ => BTreeMap::new(),
+    };
+    let mut out = Holdings::new();
+    let mut cash = value;
+    for (asset, w) in weights.iter().filter(|(a, w)| **w > 0.0 && !a.eq_ignore_ascii_case(quote)) {
+        match prices.get(asset).filter(|p| **p > 0.0) {
+            Some(p) => {
+                add_to(&mut out, asset, value * w / p);
+                cash -= value * w;
+            }
+            None => {
+                // Not priced today: what the book holds of it stays, the rest of its share stays cash.
+                if let Some(q) = book.get(asset) {
+                    add_to(&mut out, asset, *q);
+                }
+            }
+        }
     }
-    for (m, v) in short.iter().filter(|(_, v)| **v > 0.0) {
-        *out.entry(m.clone()).or_insert(0.0) += moved * v / need;
+    add_to(&mut out, quote, cash.max(0.0));
+    out
+}
+
+/// One system's day inside a fund: its own target from its live signal.
+#[derive(Debug, Clone)]
+pub struct SliceDay {
+    pub member: String,
+    pub label: String,
+    pub target: Target,
+    pub data_fresh: bool,
+}
+
+/// One fund's part of a batch.
+#[derive(Debug, Clone)]
+pub struct FundInput {
+    pub fund_id: String,
+    pub label: String,
+    pub slices: Vec<SliceDay>,
+    /// Member → share of the fund the method gives it today (what is left of 1 is the fund's own cash). Needed on
+    /// the first run, a split day and for a deposit.
+    pub split: Option<BTreeMap<String, f64>>,
+    /// The first run, or the fund's rebalance day.
+    pub split_day: bool,
+    /// The fund's amount, booked on its very first run.
+    pub capital: f64,
+    /// This fund's part of the new money found on the account.
+    pub deposit: f64,
+}
+
+/// A fund's slices for a batch, from their books (member → book, the fund's cash under `CASH`): the first run's
+/// capital and a deposit booked by the split, a split day's moves between the books, and what every slice wants.
+pub fn plan_fund(
+    books: &BTreeMap<String, Holdings>,
+    input: &FundInput,
+    prices: &BTreeMap<String, f64>,
+    quote: &str,
+) -> Result<(Vec<PlannedSlice>, Vec<String>), String> {
+    let mut books = books.clone();
+    for m in input.slices.iter().map(|s| s.member.as_str()).chain([CASH]) {
+        books.entry(m.to_string()).or_default();
+    }
+    let mut notes = Vec::new();
+    let first = books.values().all(|h| h.values().all(|x| x.abs() < 1e-12));
+    let split = || input.split.as_ref().ok_or_else(|| format!("{}: the method's split is missing", input.label));
+    if first {
+        for (m, amount) in by_split(input.capital, split()?) {
+            if let Some(h) = books.get_mut(&m) {
+                add_to(h, quote, amount);
+            }
+        }
+        notes.push(format!("first run: {:.2} {quote} split by the method", input.capital));
+    }
+    if input.deposit >= MIN_MOVE {
+        for (m, amount) in by_split(input.deposit, split()?) {
+            if let Some(h) = books.get_mut(&m) {
+                add_to(h, quote, amount);
+            }
+        }
+        notes.push(format!("deposit: {:.2} {quote} new money, split by the method", input.deposit));
+    }
+    let mut missing = Vec::new();
+    let mut values: BTreeMap<String, f64> = books.iter().map(|(m, h)| (m.clone(), book_value(h, prices, quote, &mut missing))).collect();
+    if !missing.is_empty() {
+        notes.push(format!("no price for {}: counted as 0", missing.join(", ")));
+    }
+    if input.split_day && !first {
+        let total: f64 = values.values().sum();
+        for (m, want) in by_split(total, split()?) {
+            let Some(h) = books.get_mut(&m) else { continue };
+            let have = values.get(&m).copied().unwrap_or(0.0);
+            if (want - have).abs() >= MIN_MOVE {
+                // Cash moves in the books; the batch sells and buys what that changes.
+                add_to(h, quote, want - have);
+                values.insert(m.clone(), want);
+                notes.push(format!("{m}: {:+.2} {quote} to its share (rebalance)", want - have));
+            }
+        }
+    }
+    let refreshed = first || input.split_day || input.deposit >= MIN_MOVE;
+    let mut out = Vec::new();
+    for s in &input.slices {
+        let book = books[&s.member].clone();
+        let target = match &s.target {
+            Target::Portfolio(p) if refreshed && !p.rebalance => Target::Portfolio(PortfolioTarget { weights: p.weights.clone(), rebalance: true }),
+            t => t.clone(),
+        };
+        let want = if s.data_fresh {
+            wanted(&book, values[&s.member], &target, prices, quote)
+        } else {
+            notes.push(format!("{}: no fresh data, keeps what it holds", s.label));
+            book.clone()
+        };
+        out.push(PlannedSlice { owner: slice_owner(&input.fund_id, &s.member), label: format!("{} · {}", input.label, s.label), before: book, wanted: want });
+    }
+    let cash = books[CASH].clone();
+    let cash_value = values[CASH];
+    out.push(PlannedSlice {
+        owner: slice_owner(&input.fund_id, CASH),
+        label: format!("{} · cash", input.label),
+        wanted: wanted(&cash, cash_value, &Target::Flat, prices, quote),
+        before: cash,
+    });
+    Ok((out, notes))
+}
+
+/// New money on a shared account, split between its funds: by their planned monthly deposits, or by their value
+/// when none plans one.
+pub fn share_deposit(amount: f64, funds: &[(String, f64, f64)]) -> BTreeMap<String, f64> {
+    let planned: f64 = funds.iter().map(|(_, monthly, _)| monthly.max(0.0)).sum();
+    let valued: f64 = funds.iter().map(|(_, _, value)| value.max(0.0)).sum();
+    funds
+        .iter()
+        .map(|(id, monthly, value)| {
+            let share = if planned > 0.0 {
+                monthly.max(0.0) / planned
+            } else if valued > 0.0 {
+                value.max(0.0) / valued
+            } else {
+                1.0 / funds.len() as f64
+            };
+            (id.clone(), amount * share)
+        })
+        .collect()
+}
+
+/// One slice in a batch: its books before trading (capital, deposits and split moves already in) and what it wants.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlannedSlice {
+    pub owner: String,
+    /// "Fund name · system", for the pages.
+    pub label: String,
+    pub before: Holdings,
+    pub wanted: Holdings,
+}
+
+/// Each slice's books after the pooled run. Per asset: the slices on the side of the net change share what the pool
+/// really traded (quantity and quote, fees included); the opposite side is matched in full inside the batch at the
+/// reference price. What is left over (rounding, dust, fees paid in another asset) goes to the holders pro rata.
+pub fn allocate(
+    slices: &[PlannedSlice],
+    pool_before: &Holdings,
+    pool_after: &Holdings,
+    flows: &BTreeMap<String, f64>,
+    prices: &BTreeMap<String, f64>,
+    quote: &str,
+) -> BTreeMap<String, Holdings> {
+    let mut out: BTreeMap<String, Holdings> = slices.iter().map(|s| (s.owner.clone(), s.before.clone())).collect();
+    let mut assets: Vec<String> = slices.iter().flat_map(|s| s.before.keys().chain(s.wanted.keys()).cloned()).collect();
+    assets.sort();
+    assets.dedup();
+    for asset in assets.iter().filter(|a| !a.eq_ignore_ascii_case(quote)) {
+        let delta = |s: &PlannedSlice| s.wanted.get(asset).copied().unwrap_or(0.0) - s.before.get(asset).copied().unwrap_or(0.0);
+        let buys: f64 = slices.iter().map(delta).filter(|d| *d > 0.0).sum();
+        let sells: f64 = slices.iter().map(delta).filter(|d| *d < 0.0).map(f64::abs).sum();
+        if buys <= 0.0 && sells <= 0.0 {
+            continue;
+        }
+        let price = prices.get(asset).copied().unwrap_or(0.0);
+        let matched = buys.min(sells);
+        let traded = pool_after.get(asset).copied().unwrap_or(0.0) - pool_before.get(asset).copied().unwrap_or(0.0);
+        let flow = flows.get(asset).copied().unwrap_or(0.0);
+        let net_buy = buys >= sells;
+        for s in slices {
+            let d = delta(s);
+            if d == 0.0 {
+                continue;
+            }
+            let book = out.get_mut(&s.owner).expect("every slice has a book");
+            let on_net_side = (d > 0.0) == net_buy;
+            if !on_net_side {
+                // Matched in full by the other side, at the reference price.
+                add_to(book, asset, d);
+                add_to(book, quote, -d * price);
+                continue;
+            }
+            let side_total = if net_buy { buys } else { sells };
+            let share = d.abs() / side_total;
+            // Its part of the matched quantity, at the reference price ...
+            let internal = matched * share * d.signum();
+            add_to(book, asset, internal);
+            add_to(book, quote, -internal * price);
+            // ... and its part of what the venue really filled, with its quote and fees.
+            let real = if net_buy { traded.max(0.0) } else { traded.min(0.0) };
+            add_to(book, asset, real * share);
+            add_to(book, quote, flow * share);
+        }
+    }
+    // Leftovers per asset, pro rata to what each book holds of it (rounding, dust, fees in another asset).
+    for asset in pool_after.keys().chain(pool_before.keys()).cloned().collect::<std::collections::BTreeSet<_>>() {
+        let booked: f64 = out.values().map(|h| h.get(&asset).copied().unwrap_or(0.0)).sum();
+        let rest = pool_after.get(&asset).copied().unwrap_or(0.0) - booked;
+        if rest.abs() < 1e-12 {
+            continue;
+        }
+        let holders: Vec<(String, f64)> =
+            out.iter().map(|(o, h)| (o.clone(), h.get(&asset).copied().unwrap_or(0.0).max(0.0))).filter(|(_, q)| *q > 0.0).collect();
+        let total: f64 = holders.iter().map(|(_, q)| q).sum();
+        if total > 0.0 {
+            for (o, q) in holders {
+                add_to(out.get_mut(&o).unwrap(), &asset, rest * q / total);
+            }
+        } else if let Some(first) = slices.first() {
+            add_to(out.get_mut(&first.owner).unwrap(), &asset, rest);
+        }
     }
     out
 }
 
-fn add_cash(h: &mut Holdings, quote: &str, delta: f64) {
-    let entry = h.entry(quote.to_string()).or_insert(0.0);
-    *entry += delta;
-    if entry.abs() < 1e-9 {
-        h.remove(quote);
-    }
-}
-
-/// The worst of the slices' outcomes: a day is done when every slice is.
-pub fn combined_status(statuses: impl IntoIterator<Item = RunStatus>) -> RunStatus {
-    let rank = |s: RunStatus| match s {
-        RunStatus::Done => 0,
-        RunStatus::GuardStopped => 1,
-        RunStatus::Partial => 2,
-        RunStatus::Failed => 3,
-        RunStatus::Running | RunStatus::Interrupted => 4,
-    };
-    statuses.into_iter().max_by_key(|s| rank(*s)).unwrap_or(RunStatus::Done)
-}
-
-/// One fund day on `venue` (the fund's account, or its paper account).
-pub fn run_day(engine: &Engine, store: &dyn RunStore, venue: &dyn ExecutionVenue, day: &FundDay) -> Result<FundOutcome, String> {
-    let q = day.quote.as_str();
-    let mut members: Vec<String> = day.slices.iter().map(|s| s.member.clone()).collect();
-    members.push(CASH.into());
-    let owner = |m: &str| slice_owner(&day.fund_id, m);
-    let mut books: BTreeMap<String, Holdings> = BTreeMap::new();
-    for m in &members {
-        books.insert(m.clone(), store.holdings(&owner(m), &day.exchange_id)?);
-    }
-    let before = books.clone();
-    let mut notes = Vec::new();
-    let save = |m: &str, h: &Holdings| store.set_holdings(&owner(m), &day.exchange_id, h);
-
-    // The very first run: the fund's amount, split by the method.
-    let first = books.values().all(|h| h.values().all(|q| q.abs() < 1e-12));
-    if first {
-        let split = day.split.as_ref().ok_or("the first run needs the method's split")?;
-        for (m, amount) in by_split(day.capital, split) {
-            if let Some(h) = books.get_mut(&m) {
-                add_cash(h, q, amount);
-                save(&m, h)?;
-            }
+/// The quote each asset brought into the pool through the run's fills, fees included (negative for buys).
+pub fn flows(orders: &[OrderRecord], quote: &str) -> BTreeMap<String, f64> {
+    let mut out = BTreeMap::new();
+    for o in orders {
+        let Some(r) = o.filled() else { continue };
+        if !o.instrument.quote().eq_ignore_ascii_case(quote) {
+            continue;
         }
-        notes.push(format!("first run: {:.2} {q} split by the method", day.capital));
-    }
-    // New money on the account, split like the method splits today.
-    if day.deposit >= MIN_MOVE {
-        let split = day.split.as_ref().ok_or("a deposit needs the method's split")?;
-        for (m, amount) in by_split(day.deposit, split) {
-            if let Some(h) = books.get_mut(&m) {
-                add_cash(h, q, amount);
-                save(&m, h)?;
-            }
-        }
-        notes.push(format!("deposit: {:.2} {q} new on the account, split by the method", day.deposit));
-    }
-
-    let mut missing = Vec::new();
-    let values: BTreeMap<String, f64> = books.iter().map(|(m, h)| (m.clone(), book_value(h, &day.prices, q, &mut missing))).collect();
-    if !missing.is_empty() {
-        notes.push(format!("no price for {}: counted as 0 when splitting", missing.join(", ")));
-    }
-    let total: f64 = values.values().sum();
-    let wanted: Option<BTreeMap<String, f64>> = match (&day.split, day.split_day && !first) {
-        (Some(split), true) => Some(by_split(total, split)),
-        _ => None,
-    };
-    let topped_up: Vec<String> = if day.deposit >= MIN_MOVE || first { members.clone() } else { Vec::new() };
-
-    let mut slices: Vec<(String, RunRecord)> = Vec::new();
-    let run = |slice: &SliceDay, target: Target| -> Result<RunRecord, String> {
-        let req = RunRequest {
-            run_id: slice_run_id(&day.fund_id, &slice.member, &day.close),
-            owner: owner(&slice.member),
-            exchange_id: day.exchange_id.clone(),
-            mode: day.mode,
-            quote: day.quote.clone(),
-            target,
-            reference_prices: day.prices.clone(),
-            data_fresh: slice.data_fresh,
-            armed: day.armed,
-            account_belongs: true,
-            close_date: Some(day.close.clone()),
-            signal: slice.signal.clone(),
-            initial_capital: None,
-            initial_holdings: None,
-            leverage: 1.0,
+        let flow = match o.side {
+            Side::Buy => -(r.quote_amount + r.fee_in(quote)),
+            Side::Sell => r.quote_amount - r.fee_in(quote),
         };
-        engine.run(store, venue, &req)
-    };
-    // A Portfolio slice that only drifts trades nothing, unless money came in or the split moves it.
-    let own_target = |slice: &SliceDay, refreshed: bool| match &slice.target {
-        Target::Portfolio(p) if refreshed && !p.rebalance => Target::Portfolio(PortfolioTarget { weights: p.weights.clone(), rebalance: true }),
-        t => t.clone(),
-    };
-
-    // 1. Slices above their share keep only that share.
-    let mut done = std::collections::BTreeSet::new();
-    if let Some(wanted) = &wanted {
-        for slice in &day.slices {
-            let (value, want) = (values[&slice.member], wanted.get(&slice.member).copied().unwrap_or(0.0));
-            if value - want >= MIN_MOVE && value > 0.0 {
-                let record = run(slice, scale_target(&slice.target, want / value, q))?;
-                notes.push(format!("{}: keeps {:.2} of {:.2} {q} (split day)", slice.member, want, value));
-                slices.push((slice.member.clone(), record));
-                done.insert(slice.member.clone());
-            }
-        }
-        // 2. Their freed cash goes to the books below their share.
-        for m in &members {
-            books.insert(m.clone(), store.holdings(&owner(m), &day.exchange_id)?);
-        }
-        let mut missing = Vec::new();
-        let mut spare = BTreeMap::new();
-        let mut short = BTreeMap::new();
-        for m in &members {
-            let value = book_value(&books[m], &day.prices, q, &mut missing);
-            let want = wanted.get(m).copied().unwrap_or(0.0);
-            let cash = books[m].get(q).copied().unwrap_or(0.0).max(0.0);
-            if value > want {
-                spare.insert(m.clone(), (value - want).min(cash));
-            } else {
-                short.insert(m.clone(), want - value);
-            }
-        }
-        for (m, delta) in transfers(&spare, &short) {
-            if let Some(h) = books.get_mut(&m) {
-                add_cash(h, q, delta);
-                save(&m, h)?;
-            }
-            notes.push(format!("{m}: {delta:+.2} {q} moved in the books"));
-        }
+        *out.entry(o.instrument.base().to_string()).or_insert(0.0) += flow;
     }
-    // 3. Everyone else trades to its system's target.
-    for slice in day.slices.iter().filter(|s| !done.contains(&s.member)) {
-        let refreshed = wanted.is_some() || topped_up.contains(&slice.member);
-        let record = run(slice, own_target(slice, refreshed))?;
-        slices.push((slice.member.clone(), record));
-    }
-    let mut after = BTreeMap::new();
-    for m in &members {
-        after.insert(m.clone(), store.holdings(&owner(m), &day.exchange_id)?);
-    }
-    let status = combined_status(slices.iter().map(|(_, r)| r.status));
-    Ok(FundOutcome { status, slices, notes, before, after })
+    out
 }
 
-/// The parent record of a fund day, under the fund's own owner: what the
-/// pages list, with each slice's run and status in `signal.slices`.
-pub fn day_record(id: &str, owner: &str, day: &FundDay, outcome: &FundOutcome, started_at: String) -> RunRecord {
-    let combine = |books: &BTreeMap<String, Holdings>| {
-        let mut all = Holdings::new();
-        for h in books.values() {
-            for (a, q) in h {
-                *all.entry(a.clone()).or_insert(0.0) += q;
+#[derive(Debug, Clone)]
+pub struct Batch {
+    pub run_id: String,
+    pub exchange_id: String,
+    pub mode: Mode,
+    pub quote: String,
+    pub close: String,
+    pub armed: bool,
+    pub data_fresh: bool,
+    pub prices: BTreeMap<String, f64>,
+    pub slices: Vec<PlannedSlice>,
+    /// What the pages show about the batch (its funds).
+    pub signal: Value,
+}
+
+#[derive(Debug)]
+pub struct BatchOutcome {
+    pub record: RunRecord,
+    /// The slices the run traded for: the snapshot of its first attempt.
+    pub slices: Vec<PlannedSlice>,
+    pub after: BTreeMap<String, Holdings>,
+}
+
+/// One pooled run: every slice's books into the pool, the engine to the sum of what they want, the result back to
+/// the books. Resumable: the first attempt's snapshot stays in the run's record and every attempt allocates from it.
+pub fn run_batch(engine: &Engine, store: &dyn RunStore, venue: &dyn ExecutionVenue, batch: &Batch) -> Result<BatchOutcome, String> {
+    let q = batch.quote.as_str();
+    let pool = pool_owner(&batch.exchange_id);
+    let existing = store.load_run(&batch.run_id)?;
+    let slices: Vec<PlannedSlice> = match existing.as_ref().and_then(|r| r.signal.get("slices").cloned()) {
+        Some(snapshot) => serde_json::from_value(snapshot).map_err(|e| format!("the batch snapshot: {e}"))?,
+        None => batch.slices.clone(),
+    };
+    let mut pool_before = Holdings::new();
+    let mut want = Holdings::new();
+    for s in &slices {
+        for (a, x) in &s.before {
+            add_to(&mut pool_before, a, *x);
+        }
+        for (a, x) in &s.wanted {
+            add_to(&mut want, a, *x);
+        }
+    }
+    let mut prices = batch.prices.clone();
+    for asset in want.keys().chain(pool_before.keys()) {
+        if !prices.contains_key(asset) && !asset.eq_ignore_ascii_case(q) {
+            if let Some(mid) = venue.instrument(&format!("{asset}/{q}")).and_then(|i| venue.order_book(&i)).ok().and_then(|b| b.mid()) {
+                prices.insert(asset.clone(), mid);
             }
         }
-        all
+    }
+    if existing.is_none() {
+        store.set_holdings(&pool, &batch.exchange_id, &pool_before)?;
+    }
+    let mut missing = Vec::new();
+    let total = book_value(&want, &prices, q, &mut missing);
+    let weights: BTreeMap<String, f64> = if total > 0.0 {
+        want.iter()
+            .map(|(a, x)| (a.clone(), if a.eq_ignore_ascii_case(q) { *x } else { x * prices.get(a).copied().unwrap_or(0.0) } / total))
+            .filter(|(_, w)| *w > 0.0)
+            .collect()
+    } else {
+        [(q.to_string(), 1.0)].into_iter().collect()
     };
-    let fees = outcome.slices.iter().map(|(_, r)| r.fees).sum();
-    let cost = outcome.slices.iter().map(|(_, r)| r.cost).sum();
-    let mut notes = outcome.notes.clone();
-    let mut errors = Vec::new();
-    for (m, r) in &outcome.slices {
-        notes.extend(r.notes.iter().map(|n| format!("{m}: {n}")));
-        errors.extend(r.errors.iter().map(|e| format!("{m}: {e}")));
+    let mut signal = batch.signal.clone();
+    if let Some(object) = signal.as_object_mut() {
+        object.insert("slices".into(), serde_json::to_value(&slices).map_err(|e| e.to_string())?);
+    }
+    let req = RunRequest {
+        run_id: batch.run_id.clone(),
+        owner: pool.clone(),
+        exchange_id: batch.exchange_id.clone(),
+        mode: batch.mode,
+        quote: batch.quote.clone(),
+        target: Target::Portfolio(PortfolioTarget { weights, rebalance: true }),
+        reference_prices: prices.clone(),
+        data_fresh: batch.data_fresh,
+        armed: batch.armed,
+        account_belongs: true,
+        close_date: Some(batch.close.clone()),
+        signal,
+        initial_capital: None,
+        initial_holdings: None,
+        leverage: 1.0,
+    };
+    let record = engine.run(store, venue, &req)?;
+    // What the pool holds now: its books before the run and every fill since (a run cut off keeps no `holdings_after`).
+    let before = record.holdings_before.clone().unwrap_or_else(|| pool_before.clone());
+    let orders = store.orders(&record.id)?;
+    let mut pool_after = before.clone();
+    for o in &orders {
+        if let Some(r) = o.filled() {
+            apply_fill(&mut pool_after, &o.instrument, o.side, r);
+        }
+    }
+    let after = allocate(&slices, &before, &pool_after, &flows(&orders, q), &prices, q);
+    for (owner, h) in &after {
+        store.set_holdings(owner, &batch.exchange_id, h)?;
+    }
+    // The pool is only the sum of the books while it trades.
+    store.set_holdings(&pool, &batch.exchange_id, &Holdings::new())?;
+    Ok(BatchOutcome { record, slices, after })
+}
+
+/// The day record of one fund in a batch, under the fund's own owner: what the pages list.
+pub fn day_record(id: &str, owner: &str, fund_id: &str, batch: &Batch, outcome: &BatchOutcome, extra: Value, notes: Vec<String>) -> RunRecord {
+    let prefix = format!("fund:{fund_id}:");
+    let q = batch.quote.as_str();
+    let mut missing = Vec::new();
+    let mine: Vec<&PlannedSlice> = outcome.slices.iter().filter(|s| s.owner.starts_with(&prefix)).collect();
+    let mut before = Holdings::new();
+    let mut after = Holdings::new();
+    let rows: Vec<Value> = mine
+        .iter()
+        .map(|s| {
+            let now = outcome.after.get(&s.owner).cloned().unwrap_or_default();
+            for (a, x) in &s.before {
+                add_to(&mut before, a, *x);
+            }
+            for (a, x) in &now {
+                add_to(&mut after, a, *x);
+            }
+            json!({
+                "member": s.owner.trim_start_matches(&prefix),
+                "before": book_value(&s.before, &batch.prices, q, &mut missing),
+                "after": book_value(&now, &batch.prices, q, &mut missing),
+                "holds": now,
+            })
+        })
+        .collect();
+    let mut signal = json!({ "fund": fund_id, "poolRunId": outcome.record.id, "slices": rows, "batch": batch.signal });
+    if let (Some(object), Some(more)) = (signal.as_object_mut(), extra.as_object()) {
+        object.extend(more.clone());
+    }
+    let others = outcome.slices.len() - mine.len();
+    let mut notes = notes;
+    if others > 0 {
+        notes.push(format!("netted with {others} slice(s) of other funds on this account"));
     }
     RunRecord {
         id: id.to_string(),
         owner: owner.to_string(),
-        exchange_id: day.exchange_id.clone(),
-        mode: day.mode.as_str().to_string(),
-        close_date: Some(day.close.clone()),
-        status: outcome.status,
+        exchange_id: batch.exchange_id.clone(),
+        mode: batch.mode.as_str().to_string(),
+        close_date: Some(batch.close.clone()),
+        status: outcome.record.status,
         target: Target::Flat,
-        quote: day.quote.clone(),
-        signal: json!({
-            "fund": day.fund_id,
-            "splitDay": day.split_day,
-            "split": day.split,
-            "deposit": day.deposit,
-            "slices": outcome.slices.iter().map(|(m, r)| json!({
-                "member": m, "runId": r.id, "status": r.status.as_str(), "target": r.target,
-            })).collect::<Vec<_>>(),
-        }),
-        reference_prices: day.prices.clone(),
+        quote: batch.quote.clone(),
+        signal,
+        reference_prices: batch.prices.clone(),
         route: None,
-        guards: Vec::new(),
-        holdings_before: Some(combine(&outcome.before)),
-        holdings_after: Some(combine(&outcome.after)),
-        dust: Vec::new(),
+        guards: outcome.record.guards.clone(),
+        holdings_before: Some(before),
+        holdings_after: Some(after),
+        dust: outcome.record.dust.clone(),
         planned: None,
         notes,
-        errors,
-        cost,
-        fees,
-        started_at,
-        finished_at: Some(super::engine::now_rfc3339()),
+        errors: outcome.record.errors.clone(),
+        // The pooled run's costs, shared by every fund in it.
+        cost: outcome.record.cost,
+        fees: outcome.record.fees,
+        started_at: outcome.record.started_at.clone(),
+        finished_at: outcome.record.finished_at.clone(),
         timings: BTreeMap::new(),
     }
 }
@@ -361,51 +507,132 @@ pub fn day_record(id: &str, owner: &str, day: &FundDay, outcome: &FundOutcome, s
 mod tests {
     use super::*;
 
-    fn split(pairs: &[(&str, f64)]) -> BTreeMap<String, f64> {
-        pairs.iter().map(|(m, s)| (m.to_string(), *s)).collect()
+    fn h(pairs: &[(&str, f64)]) -> Holdings {
+        pairs.iter().map(|(a, q)| (a.to_string(), *q)).collect()
+    }
+
+    fn prices() -> BTreeMap<String, f64> {
+        h(&[("SOL", 200.0), ("ETH", 4000.0)])
+    }
+
+    fn slice(owner: &str, before: &[(&str, f64)], wanted: &[(&str, f64)]) -> PlannedSlice {
+        PlannedSlice { owner: owner.into(), label: owner.into(), before: h(before), wanted: h(wanted) }
+    }
+
+    fn sum(books: &BTreeMap<String, Holdings>) -> Holdings {
+        let mut out = Holdings::new();
+        for b in books.values() {
+            for (a, q) in b {
+                add_to(&mut out, a, *q);
+            }
+        }
+        out
     }
 
     #[test]
-    fn a_slice_that_keeps_part_of_its_money_holds_the_rest_as_cash() {
-        let Target::Portfolio(p) = scale_target(&Target::Hold("SOL".into()), 0.6, "USDT") else { panic!() };
-        assert_eq!(p.weights, split(&[("SOL", 0.6), ("USDT", 0.4)]));
-        assert!(p.rebalance);
-        let mixed = Target::Portfolio(PortfolioTarget { weights: split(&[("BTC", 0.5), ("ETH", 0.3), ("USDT", 0.2)]), rebalance: false });
-        let Target::Portfolio(p) = scale_target(&mixed, 0.5, "USDT") else { panic!() };
-        assert_eq!(p.weights, split(&[("BTC", 0.25), ("ETH", 0.15), ("USDT", 0.6)]));
-        assert_eq!(scale_target(&Target::Flat, 0.5, "USDT"), Target::Flat);
+    fn a_slice_wants_its_value_spread_by_its_target() {
+        let book = h(&[("USDT", 100.0), ("SOL", 1.0)]);
+        assert_eq!(wanted(&book, 300.0, &Target::Hold("ETH".into()), &prices(), "USDT"), h(&[("ETH", 0.075)]));
+        assert_eq!(wanted(&book, 300.0, &Target::Flat, &prices(), "USDT"), h(&[("USDT", 300.0)]));
+        let mix = Target::Portfolio(PortfolioTarget { weights: h(&[("SOL", 0.5), ("USDT", 0.5)]), rebalance: true });
+        assert_eq!(wanted(&book, 300.0, &mix, &prices(), "USDT"), h(&[("SOL", 0.75), ("USDT", 150.0)]));
+        let drift = Target::Portfolio(PortfolioTarget { weights: h(&[("SOL", 1.0)]), rebalance: false });
+        assert_eq!(wanted(&book, 300.0, &drift, &prices(), "USDT"), book);
+        // Not priced: kept, and its share stays cash.
+        assert_eq!(wanted(&h(&[("XYZ", 5.0)]), 100.0, &Target::Hold("XYZ".into()), &prices(), "USDT"), h(&[("XYZ", 5.0), ("USDT", 100.0)]));
+    }
+
+    #[test]
+    fn opposite_moves_cancel_and_change_hands_at_the_reference_price() {
+        // a: SOL -> cash, b: cash -> SOL. The pool trades nothing.
+        let slices = [slice("a", &[("SOL", 1.0)], &[("USDT", 200.0)]), slice("b", &[("USDT", 200.0)], &[("SOL", 1.0)])];
+        let pool = h(&[("SOL", 1.0), ("USDT", 200.0)]);
+        let out = allocate(&slices, &pool, &pool, &BTreeMap::new(), &prices(), "USDT");
+        assert_eq!(out["a"], h(&[("USDT", 200.0)]));
+        assert_eq!(out["b"], h(&[("SOL", 1.0)]));
+    }
+
+    #[test]
+    fn the_net_side_shares_the_real_fills_and_pays_the_fees() {
+        // a sells 1 SOL, b and c buy 1 and 2: 1 matched, 2 bought on the venue at 201 with 0.40 fees.
+        let slices = [
+            slice("a", &[("SOL", 1.0)], &[("USDT", 200.0)]),
+            slice("b", &[("USDT", 200.0)], &[("SOL", 1.0)]),
+            slice("c", &[("USDT", 400.0)], &[("SOL", 2.0)]),
+        ];
+        let before = h(&[("SOL", 1.0), ("USDT", 600.0)]);
+        let after = h(&[("SOL", 3.0), ("USDT", 600.0 - 402.0 - 0.40)]);
+        let flows = h(&[("SOL", -402.40)]);
+        let out = allocate(&slices, &before, &after, &flows, &prices(), "USDT");
+        // a is matched in full at 200, free.
+        assert_eq!(out["a"], h(&[("USDT", 200.0)]));
+        // b and c get 1/3 and 2/3 of the 1 matched SOL at 200 and of the 2 bought SOL at the real cost.
+        assert!((out["b"]["SOL"] - 1.0).abs() < 1e-12 && (out["c"]["SOL"] - 2.0).abs() < 1e-12);
+        assert!((out["b"]["USDT"] - (200.0 - 200.0 / 3.0 - 402.40 / 3.0)).abs() < 1e-9);
+        assert!((out["c"]["USDT"] - (400.0 - 400.0 / 3.0 - 2.0 * 402.40 / 3.0)).abs() < 1e-9);
+        let total = sum(&out);
+        assert!((total["SOL"] - after["SOL"]).abs() < 1e-12 && (total["USDT"] - after["USDT"]).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_partial_fill_leaves_the_buyers_cash_in_proportion() {
+        // b wants 2 SOL, a sells 1: 1 matched, only 0.5 of the other 1 fills.
+        let slices = [slice("a", &[("SOL", 1.0)], &[("USDT", 200.0)]), slice("b", &[("USDT", 400.0)], &[("SOL", 2.0)])];
+        let before = h(&[("SOL", 1.0), ("USDT", 400.0)]);
+        let after = h(&[("SOL", 1.5), ("USDT", 299.9)]);
+        let out = allocate(&slices, &before, &after, &h(&[("SOL", -100.1)]), &prices(), "USDT");
+        assert_eq!(out["a"], h(&[("USDT", 200.0)]));
+        assert!((out["b"]["SOL"] - 1.5).abs() < 1e-12);
+        assert!((out["b"]["USDT"] - 99.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn leftovers_go_to_the_holders_so_the_books_add_up() {
+        // The venue left 0.001 SOL of dust the plan did not expect.
+        let slices = [slice("a", &[("SOL", 1.0)], &[("USDT", 200.0)]), slice("b", &[("SOL", 1.0)], &[("SOL", 1.0)])];
+        let before = h(&[("SOL", 2.0)]);
+        let after = h(&[("SOL", 1.001), ("USDT", 199.6)]);
+        let out = allocate(&slices, &before, &after, &h(&[("SOL", 199.6)]), &prices(), "USDT");
+        let total = sum(&out);
+        assert!((total["SOL"] - 1.001).abs() < 1e-12 && (total["USDT"] - 199.6).abs() < 1e-9);
+        assert!((out["a"]["USDT"] - 199.6).abs() < 1e-9, "a pays its own sell: {:?}", out["a"]);
+    }
+
+    #[test]
+    fn new_money_goes_by_planned_deposits_else_by_value() {
+        let funds = [("f".to_string(), 100.0, 1000.0), ("g".to_string(), 300.0, 500.0)];
+        assert_eq!(share_deposit(400.0, &funds), h(&[("f", 100.0), ("g", 300.0)]));
+        let none = [("f".to_string(), 0.0, 1000.0), ("g".to_string(), 0.0, 3000.0)];
+        assert_eq!(share_deposit(400.0, &none), h(&[("f", 100.0), ("g", 300.0)]));
+    }
+
+    #[test]
+    fn a_split_day_moves_cash_in_the_books_to_each_share() {
+        let books: BTreeMap<String, Holdings> =
+            [("a".to_string(), h(&[("SOL", 2.5)])), ("b".to_string(), h(&[("ETH", 0.125)]))].into_iter().collect();
+        let input = FundInput {
+            fund_id: "f".into(),
+            label: "F".into(),
+            slices: vec![
+                SliceDay { member: "a".into(), label: "A".into(), target: Target::Hold("ETH".into()), data_fresh: true },
+                SliceDay { member: "b".into(), label: "B".into(), target: Target::Hold("ETH".into()), data_fresh: true },
+            ],
+            split: Some(h(&[("a", 0.8), ("b", 0.2)])),
+            split_day: true,
+            capital: 1000.0,
+            deposit: 0.0,
+        };
+        let (plan, _) = plan_fund(&books, &input, &prices(), "USDT").unwrap();
+        assert_eq!(plan[0].before, h(&[("SOL", 2.5), ("USDT", 300.0)]));
+        assert_eq!(plan[0].wanted, h(&[("ETH", 0.2)]));
+        assert_eq!(plan[1].before, h(&[("ETH", 0.125), ("USDT", -300.0)]));
+        assert_eq!(plan[1].wanted, h(&[("ETH", 0.05)]));
+        assert_eq!(plan[2].owner, "fund:f:cash");
     }
 
     #[test]
     fn the_split_books_the_rest_as_the_funds_own_cash() {
-        let out = by_split(1000.0, &split(&[("a", 0.5), ("b", 0.3)]));
-        assert_eq!(out, split(&[("a", 500.0), ("b", 300.0), (CASH, 200.0)]));
-    }
-
-    #[test]
-    fn transfers_move_only_what_is_spare_in_proportion_to_what_is_short() {
-        // a can give 120, c 30; b is short 100, d 50: 150 moves.
-        let moves = transfers(&split(&[("a", 120.0), ("c", 30.0)]), &split(&[("b", 100.0), ("d", 50.0)]));
-        assert_eq!(moves, split(&[("a", -120.0), ("b", 100.0), ("c", -30.0), ("d", 50.0)]));
-        // Less to give than needed: each gets its part of what there is.
-        let moves = transfers(&split(&[("a", 60.0)]), &split(&[("b", 100.0), ("d", 20.0)]));
-        assert_eq!(moves, split(&[("a", -60.0), ("b", 50.0), ("d", 10.0)]));
-        // Rounding moves nothing.
-        assert!(transfers(&split(&[("a", 0.5)]), &split(&[("b", 0.5)])).is_empty());
-    }
-
-    #[test]
-    fn a_day_is_as_good_as_its_worst_slice() {
-        assert_eq!(combined_status([RunStatus::Done, RunStatus::Done]), RunStatus::Done);
-        assert_eq!(combined_status([RunStatus::Done, RunStatus::Partial, RunStatus::GuardStopped]), RunStatus::Partial);
-        assert_eq!(combined_status([RunStatus::Failed, RunStatus::Interrupted]), RunStatus::Interrupted);
-    }
-
-    #[test]
-    fn book_value_names_what_it_cannot_price() {
-        let h: Holdings = [("USDT".to_string(), 10.0), ("SOL".to_string(), 2.0), ("XYZ".to_string(), 5.0)].into_iter().collect();
-        let mut missing = Vec::new();
-        let v = book_value(&h, &split(&[("SOL", 100.0)]), "USDT", &mut missing);
-        assert_eq!((v, missing), (210.0, vec!["XYZ".to_string()]));
+        let out = by_split(1000.0, &h(&[("a", 0.5), ("b", 0.3)]));
+        assert_eq!(out, h(&[("a", 500.0), ("b", 300.0), (CASH, 200.0)]));
     }
 }

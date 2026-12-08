@@ -73,6 +73,32 @@ impl<'a> PaperVenue<'a> {
         .map_err(db_err)
     }
 
+    /// Money into the paper account: a fund's capital when it starts on a
+    /// paper account it shares with other funds.
+    pub fn deposit(&self, asset: &str, amount: f64) -> Result<(), String> {
+        let conn = self.lock()?;
+        Self::add(&conn, &self.owner, &self.venue_key, asset, amount)
+    }
+
+    /// Take over another owner's paper balances on this account (a fund's own
+    /// paper account from v1.1.19, once it trades on the shared one).
+    pub fn absorb(&self, from_owner: &str) -> Result<(), String> {
+        let conn = self.lock()?;
+        let rows: Vec<(String, f64)> = {
+            let mut stmt = conn
+                .prepare("SELECT asset, qty FROM paper_balances WHERE owner = ?1 AND venue = ?2")
+                .map_err(db_err)?;
+            let rows = stmt.query_map(params![from_owner, self.venue_key], |r| Ok((r.get(0)?, r.get(1)?))).map_err(db_err)?;
+            rows.collect::<Result<_, _>>().map_err(db_err)?
+        };
+        for (asset, qty) in rows {
+            Self::add(&conn, &self.owner, &self.venue_key, &asset, qty)?;
+        }
+        conn.execute("DELETE FROM paper_balances WHERE owner = ?1 AND venue = ?2", params![from_owner, self.venue_key])
+            .map(|_| ())
+            .map_err(db_err)
+    }
+
     /// Give a new paper account its starting capital; an account that holds
     /// anything already is left alone. Returns whether it was funded.
     pub fn fund_if_empty(&self, asset: &str, amount: f64) -> Result<bool, String> {

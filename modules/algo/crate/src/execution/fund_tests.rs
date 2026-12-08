@@ -1,38 +1,20 @@
-//! A fund's days through the execution core on the mock spot venue (card
-//! f338e314): the first split, a system switching coin, a split day that moves
-//! money between slices, a deposit, and a day run twice.
+//! Funds on the mock spot venue (cards f338e314, 7ff3a616): two funds whose
+//! moves cancel send no order, a first run buys only the net, a split day
+//! trades only what the books cannot swap, and a batch run twice sends nothing more.
 
 use std::collections::BTreeMap;
 
 use serde_json::json;
 
 use super::engine::Engine;
-use super::fund::{run_day, slice_owner, FundDay, SliceDay, CASH};
+use super::fund::{plan_fund, pool_owner, run_batch, slice_owner, Batch, FundInput, PlannedSlice, SliceDay, CASH};
 use super::portfolio_tests::{db, refs, MockSpot};
 use super::store::{Holdings, RunStatus, RunStore, SqliteStore, Target};
+use super::venue::ExecutionVenue;
 use crate::runtime::Mode;
 
-const ACCOUNT: &str = "acct-fund";
-
-fn slice(member: &str, target: Target) -> SliceDay {
-    SliceDay { member: member.into(), target, data_fresh: true, signal: json!({}) }
-}
-
-fn day(close: &str, slices: Vec<SliceDay>, split: Option<&[(&str, f64)]>, split_day: bool, deposit: f64) -> FundDay {
-    FundDay {
-        fund_id: "f".into(),
-        close: close.into(),
-        exchange_id: ACCOUNT.into(),
-        mode: Mode::Live,
-        quote: "USDT".into(),
-        armed: true,
-        slices,
-        split: split.map(|s| s.iter().map(|(m, w)| (m.to_string(), *w)).collect()),
-        split_day,
-        capital: 1000.0,
-        deposit,
-        prices: refs(),
-    }
+fn h(pairs: &[(&str, f64)]) -> Holdings {
+    pairs.iter().map(|(a, q)| (a.to_string(), *q)).collect()
 }
 
 fn value(h: &Holdings) -> f64 {
@@ -40,80 +22,132 @@ fn value(h: &Holdings) -> f64 {
     h.iter().map(|(a, q)| q * prices.get(a).copied().unwrap_or(0.0)).sum()
 }
 
-fn book(store: &SqliteStore, member: &str) -> Holdings {
-    store.holdings(&slice_owner("f", member), ACCOUNT).unwrap()
+fn fund(id: &str, slices: &[(&str, Target)], split: Option<&[(&str, f64)]>, split_day: bool) -> FundInput {
+    FundInput {
+        fund_id: id.into(),
+        label: id.to_uppercase(),
+        slices: slices.iter().map(|(m, t)| SliceDay { member: m.to_string(), label: m.to_string(), target: t.clone(), data_fresh: true }).collect(),
+        split: split.map(|s| s.iter().map(|(m, w)| (m.to_string(), *w)).collect()),
+        split_day,
+        capital: 1000.0,
+        deposit: 0.0,
+    }
+}
+
+/// The books of a fund's members as the store has them.
+fn books(store: &SqliteStore, account: &str, f: &FundInput) -> BTreeMap<String, Holdings> {
+    f.slices
+        .iter()
+        .map(|s| s.member.clone())
+        .chain([CASH.to_string()])
+        .map(|m| {
+            let book = store.holdings(&slice_owner(&f.fund_id, &m), account).unwrap();
+            (m, book)
+        })
+        .collect()
+}
+
+fn batch(store: &SqliteStore, account: &str, close: &str, funds: &[FundInput]) -> Batch {
+    let mut slices: Vec<PlannedSlice> = Vec::new();
+    for f in funds {
+        let (plan, _) = plan_fund(&books(store, account, f), f, &refs(), "USDT").unwrap();
+        slices.extend(plan);
+    }
+    Batch {
+        run_id: format!("manual-pool:{account}:0015-{close}"),
+        exchange_id: account.into(),
+        mode: Mode::Live,
+        quote: "USDT".into(),
+        close: close.into(),
+        armed: true,
+        data_fresh: true,
+        prices: refs(),
+        slices,
+        signal: json!({}),
+    }
+}
+
+fn book(store: &SqliteStore, account: &str, fund: &str, member: &str) -> Holdings {
+    store.holdings(&slice_owner(fund, member), account).unwrap()
 }
 
 #[test]
-fn a_fund_splits_its_money_trades_each_slice_moves_money_and_books_a_deposit() {
+fn two_funds_moving_opposite_ways_send_no_order() {
     let conn = db();
     let store = SqliteStore { conn: &conn };
     let venue = MockSpot::new();
+    let acct = "acct-net";
+    // Fund f's system a holds 1 SOL, fund g's system b holds 200 USDT, on one account.
+    venue.fund("SOL", 1.0);
+    venue.fund("USDT", 200.0);
+    store.set_holdings(&slice_owner("f", "a"), acct, &h(&[("SOL", 1.0)])).unwrap();
+    store.set_holdings(&slice_owner("g", "b"), acct, &h(&[("USDT", 200.0)])).unwrap();
+    let f = fund("f", &[("a", Target::Flat)], None, false);
+    let g = fund("g", &[("b", Target::Hold("SOL".into()))], None, false);
+    let out = run_batch(&Engine::default(), &store, &venue, &batch(&store, acct, "2026-12-08", &[f, g])).unwrap();
+    assert_eq!(out.record.status, RunStatus::Done, "{:?}", out.record.errors);
+    assert!(venue.sent().is_empty(), "sent {:?}", venue.sent());
+    assert_eq!(book(&store, acct, "f", "a"), h(&[("USDT", 200.0)]));
+    assert_eq!(book(&store, acct, "g", "b"), h(&[("SOL", 1.0)]));
+    assert!(store.holdings(&pool_owner(acct), acct).unwrap().is_empty(), "the pool is empty between runs");
+}
+
+#[test]
+fn a_fund_buys_only_the_net_and_its_books_add_up_to_the_account() {
+    let conn = db();
+    let store = SqliteStore { conn: &conn };
+    let venue = MockSpot::new();
+    let acct = "acct-first";
     venue.fund("USDT", 1000.0);
     let engine = Engine::default();
 
-    // Day 1: 1,000 split 50/50; a holds SOL, b holds ETH.
-    let out = run_day(&engine, &store, &venue, &day("2026-12-01", vec![slice("a", Target::Hold("SOL".into())), slice("b", Target::Hold("ETH".into()))], Some(&[("a", 0.5), ("b", 0.5)]), true, 0.0)).unwrap();
-    assert_eq!(out.status, RunStatus::Done, "{:?}", out.slices.iter().map(|(_, r)| &r.errors).collect::<Vec<_>>());
-    assert_eq!(venue.sent(), ["buy SOLUSDT", "buy ETHUSDT"]);
-    let (a, b) = (book(&store, "a"), book(&store, "b"));
-    assert!(a.contains_key("SOL") && b.contains_key("ETH"));
+    // Day 1: 1,000 split 50/50, a buys SOL, b buys ETH.
+    let day1 = fund("f", &[("a", Target::Hold("SOL".into())), ("b", Target::Hold("ETH".into()))], Some(&[("a", 0.5), ("b", 0.5)]), true);
+    let out = run_batch(&engine, &store, &venue, &batch(&store, acct, "2026-12-01", std::slice::from_ref(&day1))).unwrap();
+    assert_eq!(out.record.status, RunStatus::Done, "{:?}", out.record.errors);
+    let mut sent = venue.sent();
+    sent.sort();
+    assert_eq!(sent, ["buy ETHUSDT", "buy SOLUSDT"]);
+    let (a, b) = (book(&store, acct, "f", "a"), book(&store, acct, "f", "b"));
     assert!((value(&a) - 500.0).abs() < 2.0 && (value(&b) - 500.0).abs() < 2.0, "{a:?} {b:?}");
 
-    // Day 2: a switches to ETH, b stays: only a trades, and b's book is untouched.
-    let b_before = book(&store, "b");
-    let out = run_day(&engine, &store, &venue, &day("2026-12-02", vec![slice("a", Target::Hold("ETH".into())), slice("b", Target::Hold("ETH".into()))], None, false, 0.0)).unwrap();
-    assert_eq!(out.status, RunStatus::Done);
+    // Day 2, a split day to 80/20 with both on ETH: b's spare ETH goes to a in the books;
+    // only SOL -> ETH for the rest reaches the venue.
+    let day2 = fund("f", &[("a", Target::Hold("ETH".into())), ("b", Target::Hold("ETH".into()))], Some(&[("a", 0.8), ("b", 0.2)]), true);
+    let total = value(&a) + value(&b);
+    let out = run_batch(&engine, &store, &venue, &batch(&store, acct, "2026-12-02", std::slice::from_ref(&day2))).unwrap();
+    assert_eq!(out.record.status, RunStatus::Done, "{:?}", out.record.errors);
     assert_eq!(venue.sent()[2..], ["sell SOLUSDT", "buy ETHUSDT"]);
-    assert_eq!(book(&store, "b"), b_before);
+    let (a, b) = (book(&store, acct, "f", "a"), book(&store, acct, "f", "b"));
+    assert!((value(&a) / total - 0.8).abs() < 0.01 && (value(&b) / total - 0.2).abs() < 0.01, "{a:?} {b:?}");
+    assert!(b.get("USDT").copied().unwrap_or(0.0).abs() < 0.5, "b's cash move is settled by its ETH: {b:?}");
+    // The books add up to what the account holds.
+    let account: BTreeMap<String, f64> = venue.balances().unwrap().into_iter().map(|b| (b.asset, b.free)).collect();
+    for asset in ["ETH", "SOL", "USDT"] {
+        let booked: f64 = [book(&store, acct, "f", "a"), book(&store, acct, "f", "b"), book(&store, acct, "f", CASH)]
+            .iter()
+            .map(|h| h.get(asset).copied().unwrap_or(0.0))
+            .sum();
+        assert!((booked - account.get(asset).copied().unwrap_or(0.0)).abs() < 1e-6, "{asset}: books {booked} vs account {account:?}");
+    }
 
-    // Day 3, a split day to 80/20: b keeps 20 %, its spare cash moves to a, a buys more ETH.
-    let total = value(&book(&store, "a")) + value(&book(&store, "b"));
-    let out = run_day(&engine, &store, &venue, &day("2026-12-03", vec![slice("a", Target::Hold("ETH".into())), slice("b", Target::Hold("ETH".into()))], Some(&[("a", 0.8), ("b", 0.2)]), true, 0.0)).unwrap();
-    assert_eq!(out.status, RunStatus::Done, "{:?}", out.notes);
-    assert!(out.notes.iter().any(|n| n.starts_with("b: keeps")), "{:?}", out.notes);
-    let (a, b) = (book(&store, "a"), book(&store, "b"));
-    assert!((value(&b) / total - 0.2).abs() < 0.01, "b holds {:.2} of {total:.2}", value(&b));
-    assert!((value(&a) / total - 0.8).abs() < 0.01, "a holds {:.2} of {total:.2}", value(&a));
-    assert!(a.get("USDT").copied().unwrap_or(0.0) < 1.0, "a invested what it got: {a:?}");
-
-    // Day 4: 250 new on the account, split 50/50; both slices buy with it.
-    venue.fund("USDT", 250.0);
-    let before = value(&book(&store, "a")) + value(&book(&store, "b"));
-    let out = run_day(&engine, &store, &venue, &day("2026-12-04", vec![slice("a", Target::Hold("ETH".into())), slice("b", Target::Hold("ETH".into()))], Some(&[("a", 0.5), ("b", 0.5)]), false, 250.0)).unwrap();
-    assert_eq!(out.status, RunStatus::Done);
-    let after = value(&book(&store, "a")) + value(&book(&store, "b"));
-    assert!((after - before - 250.0).abs() < 1.0, "{before:.2} -> {after:.2}");
-    assert!(book(&store, CASH).is_empty());
-
-    // The same day again: every slice run is final, nothing more is sent.
-    let sent = venue.sent().len();
-    let again = run_day(&engine, &store, &venue, &day("2026-12-04", vec![slice("a", Target::Hold("ETH".into())), slice("b", Target::Hold("ETH".into()))], Some(&[("a", 0.5), ("b", 0.5)]), false, 0.0)).unwrap();
-    assert_eq!(again.status, RunStatus::Done);
-    assert_eq!(venue.sent().len(), sent);
+    // The same day again: the run is final, nothing more is sent and the books stay.
+    let before = (venue.sent().len(), book(&store, acct, "f", "a"));
+    let again = run_batch(&engine, &store, &venue, &batch(&store, acct, "2026-12-02", &[day2])).unwrap();
+    assert_eq!(again.record.status, RunStatus::Done);
+    assert_eq!((venue.sent().len(), book(&store, acct, "f", "a")), before);
 }
 
 #[test]
-fn a_split_under_100_percent_keeps_the_rest_as_the_funds_cash() {
+fn a_fund_keeps_what_its_split_leaves_as_its_own_cash() {
     let conn = db();
     let store = SqliteStore { conn: &conn };
     let venue = MockSpot::new();
+    let acct = "acct-cash";
     venue.fund("USDT", 1000.0);
-    // An account of its own: tests run at the same time, and one account takes one run at a time.
-    let mut d = day("2026-12-01", vec![slice("a", Target::Hold("BTC".into()))], Some(&[("a", 0.7)]), true, 0.0);
-    d.exchange_id = "acct-fund-cash".into();
-    let out = run_day(&Engine::default(), &store, &venue, &d).unwrap();
-    assert_eq!(out.status, RunStatus::Done);
-    let cash: BTreeMap<_, _> = store.holdings(&slice_owner("f", CASH), "acct-fund-cash").unwrap().into_iter().collect();
-    assert_eq!(cash.get("USDT").copied(), Some(300.0));
-    assert!((value(&store.holdings(&slice_owner("f", "a"), "acct-fund-cash").unwrap()) - 700.0).abs() < 2.0);
-}
-
-#[test]
-fn the_first_run_needs_the_split() {
-    let conn = db();
-    let store = SqliteStore { conn: &conn };
-    let venue = MockSpot::new();
-    let err = run_day(&Engine::default(), &store, &venue, &day("2026-12-01", vec![slice("a", Target::Flat)], None, true, 0.0)).unwrap_err();
-    assert!(err.contains("split"));
+    let f = fund("f", &[("a", Target::Hold("BTC".into()))], Some(&[("a", 0.7)]), true);
+    let out = run_batch(&Engine::default(), &store, &venue, &batch(&store, acct, "2026-12-01", &[f])).unwrap();
+    assert_eq!(out.record.status, RunStatus::Done);
+    assert_eq!(book(&store, acct, "f", CASH), h(&[("USDT", 300.0)]));
+    assert!((value(&book(&store, acct, "f", "a")) - 700.0).abs() < 2.0);
 }
