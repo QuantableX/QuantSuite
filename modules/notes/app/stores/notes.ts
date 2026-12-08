@@ -18,6 +18,17 @@ export const useNotesStore = defineStore('notes/notes', () => {
   const loading = ref(false)
   const dirty = ref(false)
 
+  /**
+   * Typed content waiting out the save delay, by note. It lives here, not in
+   * the editor: a note switch remounts the editor, and `open` has to see the
+   * save the previous one still owes — reopening a note within the delay
+   * (A → B → A) loaded its older copy, and the next keystroke saved that back.
+   */
+  const SAVE_DELAY_MS = 700
+  const pendingSaves = new Map<string, { timer: ReturnType<typeof setTimeout>; content: Record<string, any> }>()
+  /** Saves on their way to the database, by note — chained, so they land in order. */
+  const runningSaves = new Map<string, Promise<unknown>>()
+
   /** The sidebar's hierarchy. Notes with a missing parent surface at the root
    * rather than vanishing — a dangling parentId must not hide a note. */
   const tree = computed<NoteTreeNode[]>(() => {
@@ -75,6 +86,8 @@ export const useNotesStore = defineStore('notes/notes', () => {
   }
 
   async function open(id: string) {
+    // A failed save must not keep the note from opening; it has said so already.
+    await flushSave(id).catch(() => undefined)
     openNote.value = await invoke<Note>('plugin:notes|get_note', { id })
     dirty.value = false
     return openNote.value
@@ -113,10 +126,37 @@ export const useNotesStore = defineStore('notes/notes', () => {
   }
 
   async function saveContent(id: string, content: Record<string, any>) {
-    const summary = await invoke<NoteSummary>('plugin:notes|save_note_content', { id, content })
-    replace(summary)
-    if (openNote.value?.id === id) openNote.value = { ...openNote.value, ...summary, content }
-    dirty.value = false
+    const run = (runningSaves.get(id) ?? Promise.resolve())
+      .catch(() => undefined)
+      .then(() => invoke<NoteSummary>('plugin:notes|save_note_content', { id, content }))
+    runningSaves.set(id, run)
+    try {
+      const summary = await run
+      replace(summary)
+      if (openNote.value?.id === id) openNote.value = { ...openNote.value, ...summary, content }
+      dirty.value = false
+    } finally {
+      if (runningSaves.get(id) === run) runningSaves.delete(id)
+    }
+  }
+
+  /** Save `content` once the typing pauses; a newer call replaces the waiting one. */
+  function scheduleSave(id: string, content: Record<string, any>) {
+    const waiting = pendingSaves.get(id)
+    if (waiting) clearTimeout(waiting.timer)
+    pendingSaves.set(id, { content, timer: setTimeout(() => void flushSave(id), SAVE_DELAY_MS) })
+  }
+
+  /** Save what `id` still owes now, and wait until every save of it has landed. */
+  async function flushSave(id: string) {
+    const waiting = pendingSaves.get(id)
+    if (waiting) {
+      clearTimeout(waiting.timer)
+      pendingSaves.delete(id)
+      await saveContent(id, waiting.content)
+      return
+    }
+    await runningSaves.get(id)
   }
 
   async function move(id: string, parentId: string | null, sortIndex: number) {
@@ -170,6 +210,8 @@ export const useNotesStore = defineStore('notes/notes', () => {
     updateMeta,
     setProperty,
     saveContent,
+    scheduleSave,
+    flushSave,
     move,
     archive,
     restore,

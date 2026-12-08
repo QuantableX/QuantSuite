@@ -11,7 +11,6 @@ import StarterKit from '@tiptap/starter-kit'
 import { markRaw, shallowRef } from 'vue'
 import { useNotesStore } from '#notes/stores/notes'
 import { useSchemaStore } from '#notes/stores/schema'
-import { useDebouncedSave } from '#notes/composables/useDebouncedSave'
 import type { Backlink } from '#notes/types'
 import { NOTE_ICONS } from '#notes/utils/noteIcons'
 import { invoke } from '@tauri-apps/api/core'
@@ -20,7 +19,6 @@ const props = defineProps<{ noteId: string }>()
 
 const notes = useNotesStore()
 const schema = useSchemaStore()
-const debouncer = useDebouncedSave(700)
 
 const editor = shallowRef<Editor | null>(null)
 const titleDraft = ref('')
@@ -76,11 +74,8 @@ watch(
         onUpdate: ({ editor: ed }) => {
           const open = notes.openNote
           if (!open) return
-          const content = ed.getJSON()
           notes.dirty = true
-          debouncer.schedule(`note-${open.id}`, async () => {
-            await notes.saveContent(open.id, content as Record<string, any>)
-          })
+          notes.scheduleSave(open.id, ed.getJSON() as Record<string, any>)
         },
       }),
     )
