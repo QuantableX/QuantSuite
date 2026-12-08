@@ -434,7 +434,7 @@
       "list_strategies": "server:read",
       "get_strategy": "server:read",
       "create_strategy": "server:write",
-      "save_strategy": "server:write",
+      "save_strategy": "server:external",
       "update_strategy_meta": "server:write",
       "delete_strategy": "server:write",
       "read_strategy_file": "server:read",
@@ -492,7 +492,7 @@
       "export_all_data": "server:write",
       "import_data": "server:write",
       "get_settings": "server:read",
-      "update_settings": "server:write",
+      "update_settings": "server:external",
       "detect_python": "server:read"
     }
   }
