@@ -1199,7 +1199,7 @@ fn attempt_fund(app: &AppHandle<Wry>, row_id: &str, close: NaiveDate) -> Result<
         preps.push(FundPrep { row_id: r.system_id.clone(), fund_id: fid.to_string(), name, fund, members, slices, split_day, first: books_empty, notes });
     }
     if preps.is_empty() {
-        return Ok(store.load_run(&day_id(row_id))?);
+        return store.load_run(&day_id(row_id));
     }
 
     // Coins a slice still holds but no system scored today: the venue's mid.
@@ -1306,7 +1306,7 @@ fn attempt_fund(app: &AppHandle<Wry>, row_id: &str, close: NaiveDate) -> Result<
         planned_ok.push(p);
     }
     if planned_ok.is_empty() {
-        return Ok(store.load_run(&day_id(row_id))?);
+        return store.load_run(&day_id(row_id));
     }
     let batch = Batch {
         run_id: fund_exec::pool_run_id(&exchange_id, &settings.run_time, &close.to_string()),
