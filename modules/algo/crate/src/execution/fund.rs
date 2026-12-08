@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::engine::{apply_fill, Engine, RunRequest};
-use super::store::{Holdings, OrderRecord, PortfolioTarget, RunRecord, RunStore, Target};
+use super::store::{Holdings, OrderRecord, PortfolioTarget, RunRecord, RunStatus, RunStore, Target};
 use super::venue::{ExecutionVenue, Side};
 use crate::runtime::Mode;
 
@@ -38,13 +38,14 @@ pub fn slice_owner(fund_id: &str, member: &str) -> String {
     format!("fund:{fund_id}:{member}")
 }
 
-pub fn pool_owner(exchange_id: &str) -> String {
-    format!("pool:{exchange_id}")
+/// The pool of one batch: an account, a run time and a mode. Paper and live, or two run times, never share one.
+pub fn pool_owner(exchange_id: &str, run_time: &str, mode: Mode) -> String {
+    format!("pool:{exchange_id}:{}:{}", run_time.replace(':', ""), mode.as_str())
 }
 
-/// One pooled run per account, run time and close.
-pub fn pool_run_id(exchange_id: &str, run_time: &str, close: &str) -> String {
-    format!("manual-pool:{exchange_id}:{}-{close}", run_time.replace(':', ""))
+/// One pooled run per batch and close.
+pub fn pool_run_id(exchange_id: &str, run_time: &str, mode: Mode, close: &str) -> String {
+    format!("manual-{}-{close}", pool_owner(exchange_id, run_time, mode))
 }
 
 /// What a book is worth at `prices`; an asset without a price counts 0 and is named in `missing`.
@@ -313,7 +314,10 @@ pub fn allocate(
             // ... and its part of what the venue really filled, with its quote and fees.
             let real = if net_buy { traded.max(0.0) } else { traded.min(0.0) };
             add_to(book, asset, real * share);
-            add_to(book, quote, flow * share);
+            // A fill the other way than the books asked for is nobody's on this side: the leftover pass shares it.
+            if real != 0.0 {
+                add_to(book, quote, flow * share);
+            }
         }
     }
     // Leftovers per asset, pro rata to what each book holds of it (rounding, dust, fees in another asset).
@@ -387,6 +391,8 @@ pub fn flows(orders: &[OrderRecord], quote: &str) -> BTreeMap<String, f64> {
 #[derive(Debug, Clone)]
 pub struct Batch {
     pub run_id: String,
+    /// `pool_owner(..)` of the batch.
+    pub pool: String,
     pub exchange_id: String,
     pub mode: Mode,
     pub quote: String,
@@ -413,7 +419,7 @@ pub struct BatchOutcome {
 /// the books. Resumable: the first attempt's snapshot stays in the run's record and every attempt allocates from it.
 pub fn run_batch(engine: &Engine, store: &dyn RunStore, venue: &dyn ExecutionVenue, batch: &Batch) -> Result<BatchOutcome, String> {
     let q = batch.quote.as_str();
-    let pool = pool_owner(&batch.exchange_id);
+    let pool = batch.pool.clone();
     let existing = store.load_run(&batch.run_id)?;
     let slices: Vec<PlannedSlice> = match existing.as_ref().and_then(|r| r.signal.get("slices").cloned()) {
         Some(snapshot) => serde_json::from_value(snapshot).map_err(|e| format!("the batch snapshot: {e}"))?,
@@ -437,7 +443,41 @@ pub fn run_batch(engine: &Engine, store: &dyn RunStore, venue: &dyn ExecutionVen
             }
         }
     }
-    if existing.is_none() {
+    // A coin without any price cannot be planned: the slices keep it, outside the pool, and say so.
+    let unpriced: Vec<String> = pool_before
+        .keys()
+        .chain(want.keys())
+        .filter(|a| !a.eq_ignore_ascii_case(q) && !prices.get(*a).is_some_and(|p| *p > 0.0))
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let without = |h: &Holdings| -> Holdings { h.iter().filter(|(a, _)| !unpriced.contains(a)).map(|(a, x)| (a.clone(), *x)).collect() };
+    let kept: BTreeMap<String, Holdings> = slices
+        .iter()
+        .map(|s| (s.owner.clone(), s.before.iter().filter(|(a, _)| unpriced.contains(a)).map(|(a, x)| (a.clone(), *x)).collect()))
+        .collect();
+    let slices: Vec<PlannedSlice> = slices
+        .iter()
+        .map(|s| PlannedSlice { owner: s.owner.clone(), label: s.label.clone(), before: without(&s.before), wanted: without(&s.wanted) })
+        .collect();
+    let pool_before = without(&pool_before);
+    let want = without(&want);
+    // A first attempt, or one that stopped before the engine read its books: the pool gets them now. The account
+    // must hold at least what the books say, or the books are wrong (a withdrawal, another bot, an open order):
+    // trading on them would move money that is not the funds'.
+    let started = existing.as_ref().is_some_and(|r| r.holdings_before.is_some());
+    if !started {
+        let balances = venue.balances()?;
+        for (asset, booked) in &pool_before {
+            let free = balances.iter().filter(|b| b.asset.eq_ignore_ascii_case(asset)).map(|b| b.free).sum::<f64>();
+            if *booked > free + (booked.abs() * 1e-6).max(1e-9) {
+                return Err(format!(
+                    "the account holds {free} {asset} free, the funds' books {booked}: a withdrawal, another bot or an open order. \
+                     Nothing traded; it is tried again while the run's window is open"
+                ));
+            }
+        }
         store.set_holdings(&pool, &batch.exchange_id, &pool_before)?;
     }
     let mut missing = Vec::new();
@@ -453,6 +493,9 @@ pub fn run_batch(engine: &Engine, store: &dyn RunStore, venue: &dyn ExecutionVen
     let mut signal = batch.signal.clone();
     if let Some(object) = signal.as_object_mut() {
         object.insert("slices".into(), serde_json::to_value(&slices).map_err(|e| e.to_string())?);
+        if !unpriced.is_empty() {
+            object.insert("unpriced".into(), json!(unpriced));
+        }
     }
     let req = RunRequest {
         run_id: batch.run_id.clone(),
@@ -472,22 +515,37 @@ pub fn run_batch(engine: &Engine, store: &dyn RunStore, venue: &dyn ExecutionVen
         leverage: 1.0,
     };
     let record = engine.run(store, venue, &req)?;
-    // What the pool holds now: its books before the run and every fill since (a run cut off keeps no `holdings_after`).
-    let before = record.holdings_before.clone().unwrap_or_else(|| pool_before.clone());
     let orders = store.orders(&record.id)?;
+    let filled = orders.iter().any(|o| o.filled().is_some());
+    // The pool is only the sum of the books while it trades.
+    store.set_holdings(&pool, &batch.exchange_id, &Holdings::new())?;
+    let books_now = || -> Result<BTreeMap<String, Holdings>, String> {
+        slices.iter().map(|s| Ok((s.owner.clone(), store.holdings(&s.owner, &batch.exchange_id)?))).collect()
+    };
+    // Cut off mid-run: the books wait for the resume, which allocates from the same snapshot. Stopped before any
+    // fill (Stop all trading, not armed, a guard): nothing moves, not even between the books.
+    if record.status == RunStatus::Interrupted || (!filled && record.status == RunStatus::GuardStopped) {
+        let after = books_now()?;
+        return Ok(BatchOutcome { record, slices, after, fees: BTreeMap::new() });
+    }
+    // What the pool holds now: its books before the run and every fill since.
+    let before = record.holdings_before.clone().unwrap_or_else(|| pool_before.clone());
     let mut pool_after = before.clone();
     for o in &orders {
         if let Some(r) = o.filled() {
             apply_fill(&mut pool_after, &o.instrument, o.side, r);
         }
     }
-    let after = allocate(&slices, &before, &pool_after, &flows(&orders, q), &prices, q);
+    let mut after = allocate(&slices, &before, &pool_after, &flows(&orders, q), &prices, q);
+    for (owner, h) in after.iter_mut() {
+        for (asset, x) in kept.get(owner).into_iter().flatten() {
+            add_to(h, asset, *x);
+        }
+    }
     let fees = fee_shares(&slices, &orders, q);
     for (owner, h) in &after {
         store.set_holdings(owner, &batch.exchange_id, h)?;
     }
-    // The pool is only the sum of the books while it trades.
-    store.set_holdings(&pool, &batch.exchange_id, &Holdings::new())?;
     Ok(BatchOutcome { record, slices, after, fees })
 }
 
