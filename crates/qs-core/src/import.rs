@@ -310,12 +310,14 @@ impl Keep {
         }
         if let Some(root) = &self.root {
             for name in Self::GATEWAY_FILES {
-                let staged = staged_root.join(name);
-                let _ = std::fs::remove_file(&staged);
-                let own = root.join(name);
-                if own.exists() {
-                    std::fs::copy(&own, &staged).map_err(|e| format!("{name}: {e}"))?;
-                }
+                let _ = std::fs::remove_file(staged_root.join(name));
+            }
+            // The running gateway writes gateway.db (pairings, the audit
+            // log): copying it and its WAL files one after the other can
+            // catch them apart. The backup API takes one consistent snapshot.
+            let own = root.join(Self::GATEWAY_FILES[0]);
+            if own.exists() {
+                snapshot_db(&own, &staged_root.join(Self::GATEWAY_FILES[0])).map_err(|e| format!("gateway.db: {e}"))?;
             }
         }
         if let Some(v) = vault {
@@ -325,6 +327,19 @@ impl Keep {
         }
         Ok(())
     }
+}
+
+/// A consistent copy of a live SQLite database in one file (its WAL folded in).
+fn snapshot_db(src: &Path, dst: &Path) -> Result<(), String> {
+    let from = Connection::open_with_flags(src, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| e.to_string())?;
+    let mut to = Connection::open(dst).map_err(|e| e.to_string())?;
+    {
+        let backup = rusqlite::backup::Backup::new(&from, &mut to).map_err(|e| e.to_string())?;
+        backup.run_to_completion(256, std::time::Duration::from_millis(5), None).map_err(|e| e.to_string())?;
+    }
+    // A snapshot is one file: no WAL of its own beside it.
+    to.query_row("PRAGMA journal_mode=DELETE", [], |_| Ok(())).map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Import a bundle into a staging folder beside `target_root` and schedule
@@ -552,7 +567,14 @@ mod tests {
         // The server: its own gateway.db and role.
         let server_root = tmp.0.join("server").join("quantsuite");
         std::fs::create_dir_all(&server_root).unwrap();
-        std::fs::write(server_root.join("gateway.db"), b"the server's paired devices").unwrap();
+        // Live, as the running gateway holds it: the newest rows only in its WAL.
+        let live = Connection::open(server_root.join("gateway.db")).unwrap();
+        live.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+             CREATE TABLE devices (name TEXT); INSERT INTO devices VALUES ('the server''s paired devices');",
+        )
+        .unwrap();
+        assert!(server_root.join("gateway.db-wal").exists());
         let keep = Keep {
             settings: vec![
                 ("server.role".into(), serde_json::json!("server")),
@@ -573,7 +595,12 @@ mod tests {
         assert_eq!(get("server.role"), Some(serde_json::json!("server")), "still a server after the switch");
         assert_eq!(get("server.gateway.address"), Some(serde_json::json!("100.101.102.103:47100")));
         assert_eq!(get("server.connections"), None, "the PC's own connections stay on the PC");
-        assert_eq!(std::fs::read(staged.join("gateway.db")).unwrap(), b"the server's paired devices");
+        // One consistent file, read without the live WAL beside it.
+        assert!(!staged.join("gateway.db-wal").exists() && !staged.join("gateway.db-shm").exists(), "no WAL copied apart from its database");
+        let kept = Connection::open_with_flags(staged.join("gateway.db"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let name: String = kept.query_row("SELECT name FROM devices", [], |r| r.get(0)).unwrap();
+        assert_eq!(name, "the server's paired devices");
+        drop((kept, live));
         let vault = Vault::open(&staged.join("secrets"), &store, None).unwrap();
         assert_eq!(vault.get("gateway.server-identity").unwrap().unwrap().as_slice(), b"the server's key");
         assert!(vault.get("gateway.device-identity").unwrap().is_none(), "the PC's key never lands on the server");
