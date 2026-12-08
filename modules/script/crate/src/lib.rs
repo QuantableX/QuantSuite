@@ -519,6 +519,12 @@ fn write_version(app: &AppHandle, file: &str, content: &str, message: &str, auth
     } else {
         (false, None)
     };
+    {
+        // The file changed outside QuantScript (an agent, git, another editor) since its last recorded version:
+        // that content is kept as a version of its own before this save replaces it, never lost.
+        let conn = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
+        store::keep_external(&conn, file, &current).map_err(|e| format!("Record version: {e}"))?;
+    }
     qs_core::paths::write_atomic(&loc.path, content.as_bytes()).map_err(|e| format!("Could not write {file}: {e}"))?;
     let version = {
         let conn = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
