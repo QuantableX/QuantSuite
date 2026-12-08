@@ -19,6 +19,21 @@ from quantalgo.models import Candle, Order, Position, Trade
 log = logging.getLogger("quantalgo.backtest")
 
 
+def _epoch_seconds(value) -> Optional[float]:
+    """A candle time (epoch seconds or milliseconds, or an ISO string) in seconds."""
+    if value is None:
+        return None
+    try:
+        number = float(value)
+        return number / 1000.0 if number > 1e11 else number
+    except (TypeError, ValueError):
+        pass
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
 # -----------------------------------------------------------------------
 # Configuration
 # -----------------------------------------------------------------------
@@ -176,6 +191,14 @@ class BacktestEngine:
     def _current_candle(self) -> dict:
         return self.raw_candles[self._candle_idx]
 
+    def _bars_per_year(self) -> float:
+        """Candles per year from their median spacing (365 when it cannot be told)."""
+        seconds = [t for t in (_epoch_seconds(c.get("time")) for c in self.raw_candles) if t is not None]
+        steps = sorted(b - a for a, b in zip(seconds, seconds[1:]) if b > a)
+        if not steps:
+            return 365.0
+        return 365.25 * 86_400 / steps[len(steps) // 2]
+
     def _apply_slippage(self, price: float, side: str) -> float:
         slip = price * (self.cfg.slippage_pct / 100.0)
         if side == "buy":
@@ -198,8 +221,11 @@ class BacktestEngine:
             else:
                 return  # not filled
         else:
-            # Market order: fill at close with slippage
-            fill_price = self._apply_slippage(close_price, order.side)
+            # Market order: an order placed at a candle's close fills at the next candle's open (this one: it is
+            # filled while the next candle is fed), with slippage, as live fills right after the close. Filling at
+            # the close put one extra bar into every entry; close()/reverse() already filled at the close.
+            open_price = float(candle.get("open", close_price))
+            fill_price = self._apply_slippage(open_price, order.side)
 
         commission = fill_price * order.quantity * (self.cfg.commission_pct / 100.0)
         cost = fill_price * order.quantity + commission
@@ -487,8 +513,8 @@ class BacktestEngine:
                 var_r = sum((r - mean_r) ** 2 for r in returns) / len(returns)
                 std_r = math.sqrt(var_r) if var_r > 0 else 0.0
                 if std_r > 0:
-                    # Assume ~365 candles/year for daily candles
-                    sharpe = (mean_r / std_r) * math.sqrt(365)
+                    # Annualised by the candles' own spacing: sqrt(365) understated a 1h run's Sharpe ~4.9x.
+                    sharpe = (mean_r / std_r) * math.sqrt(self._bars_per_year())
 
         return {
             "total_return_pct": round(total_return, 4),
