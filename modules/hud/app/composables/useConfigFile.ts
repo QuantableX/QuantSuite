@@ -1,25 +1,28 @@
 /**
- * Serialized read-modify-write on the shared HUD config file.
- * Every module keeps its state under its own key in one JSON blob, so two
- * writers that read the same pre-state each drop the other's change. All writes
- * run through one promise chain and re-read the file inside it, never before.
+ * Saves to the shared HUD config file.
+ * Every module keeps its state under its own keys in one JSON blob. A save
+ * sends only those keys; Rust merges them into the stored file under one lock
+ * (`save_config`). A read-modify-write here lost changes: every HUD window
+ * runs its own copy of this queue, so two windows that read the same
+ * pre-state each saved over the other's change. The queue still keeps one
+ * window's saves in order.
  */
 
 let _writeQueue: Promise<void> = Promise.resolve();
 
 async function _write(module: string, mutate: (config: any) => void) {
   const { invoke } = await import("@tauri-apps/api/core");
-  const raw = await invoke<string>("plugin:hud|load_config");
-  const config = raw ? JSON.parse(raw) : {};
-  mutate(config);
-  await invoke("plugin:hud|save_config", { config: JSON.stringify(config) });
+  const patch: Record<string, unknown> = {};
+  mutate(patch);
+  await invoke("plugin:hud|save_config", { config: JSON.stringify(patch) });
   emitSync(module);
 }
 
 /**
- * Merge this module's keys into the stored config and save it. `mutate` runs
- * when the write's turn comes, so it must read the state it persists at that
- * moment. Rejects like a plain save — callers keep their own error handling.
+ * Store this module's keys. `mutate` sets them on the object it is given (it
+ * starts empty, the stored config is not read here) when the write's turn
+ * comes, so it must read the state it persists at that moment. Rejects like a
+ * plain save — callers keep their own error handling.
  */
 export function updateConfigFile(
   module: string,

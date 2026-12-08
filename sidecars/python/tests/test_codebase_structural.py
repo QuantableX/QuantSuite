@@ -9,8 +9,10 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "codebase_index"))
 import cli
+import db
 from db import open_db
 import structural
+import utils
 from structural import extract_symbols, extract_symbols_treesitter
 
 
@@ -104,6 +106,105 @@ class DeepTreeTests(unittest.TestCase):
         self.assertEqual((result["errors"], result["files_indexed"]), (0, 2), result)
         self.assertEqual(sorted(r[0] for r in rows), ["function", "import"])
         self.assertEqual(unhashed, 0)
+
+
+class FakeClock:
+    def __init__(self, now):
+        self.now = now
+
+    def time(self):
+        return self.now
+
+
+class WalkSearchAndStalenessTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        env = patch.dict(os.environ, {"QUANTMCP_INDEX_DIR": str(self.root / "indexes")})
+        env.start()
+        self.addCleanup(env.stop)
+        self.addCleanup(self.temp.cleanup)
+
+    def write(self, name, text, mtime=500):
+        path = self.repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        os.utime(path, (mtime, mtime))
+        return path
+
+    def index(self):
+        return cli._run_index(SimpleNamespace(
+            path=str(self.repo), name="walk", mode="structural", filter="everything",
+        ))
+
+    def symbols(self):
+        conn = open_db(cli.get_db_path("walk"))
+        try:
+            return sorted(r[0] for r in conn.execute("SELECT symbol_name FROM code_fts"))
+        finally:
+            conn.close()
+
+    def test_walk_skips_agent_worktrees(self):
+        self.write("main.py", "def main():\n    return 0\n")
+        self.write(".qs-worktrees/abc/main.py", "def main():\n    return 1\n")
+        files = utils.walk_codebase(str(self.repo))
+        self.assertEqual([Path(f).name for f in files], ["main.py"])
+        self.assertNotIn(".qs-worktrees", "".join(files))
+
+    def test_search_takes_code_text_literally(self):
+        conn = db.init_db(self.root / "fts.db")
+        try:
+            db.insert_fts(conn, "a.rs", "PtyRegistry", "struct", "rust",
+                          'use qs_pty::PtyRegistry; calc(1); "foo-bar" useTranscript.ts')
+            conn.commit()
+            for query in ["useTranscript.ts", "foo-bar", "qs_pty::PtyRegistry", "calc(",
+                          '"foo-bar', "Pty*", "NOT", "a OR"]:
+                expected = 0 if query in ("NOT", "a OR") else 1
+                self.assertEqual(len(db.search_fts(conn, query)), expected, query)
+            self.assertEqual(db.search_fts(conn, "   "), [])
+        finally:
+            conn.close()
+        self.assertEqual(db.fts_match_query('say "hi" pre*'), '"say" """hi""" "pre"*')
+
+    def test_renamed_file_makes_the_index_stale(self):
+        self.write("a.py", "def alpha():\n    return 1\n")
+        self.write("b.py", "def beta():\n    return 2\n")
+        self.assertEqual(self.index()["status"], "ok")
+        self.assertIsNone(cli._auto_refresh_if_stale("walk"))
+
+        os.rename(self.repo / "b.py", self.repo / "c.py")  # same count, same mtime
+        refreshed = cli._auto_refresh_if_stale("walk")
+
+        self.assertIsNotNone(refreshed)
+        conn = open_db(cli.get_db_path("walk"))
+        try:
+            names = sorted(Path(r[0]).name for r in conn.execute("SELECT file_path FROM files"))
+        finally:
+            conn.close()
+        self.assertEqual(names, ["a.py", "c.py"])
+
+    def test_file_edited_during_a_run_is_refreshed_later(self):
+        a = self.write("a.py", "def alpha():\n    return 1\n")
+        self.write("b.py", "def beta():\n    return 2\n")
+        clock = FakeClock(1000)
+        real_hash = cli.compute_file_hash
+
+        def hash_then_edit(path):
+            if Path(path).name == "b.py":
+                # a.py is already indexed; it changes while the run goes on.
+                a.write_text("def gamma():\n    return 3\n", encoding="utf-8")
+                os.utime(a, (1500, 1500))
+                clock.now = 2000
+            return real_hash(path)
+
+        with patch.object(cli, "time", clock), patch.object(cli, "compute_file_hash", hash_then_edit):
+            self.assertEqual(self.index()["status"], "ok")
+        self.assertEqual(self.symbols(), ["alpha", "beta"])
+
+        self.assertIsNotNone(cli._auto_refresh_if_stale("walk"))
+        self.assertEqual(self.symbols(), ["beta", "gamma"])
 
 
 if __name__ == "__main__":

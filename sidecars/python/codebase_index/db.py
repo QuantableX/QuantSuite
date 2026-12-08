@@ -199,15 +199,36 @@ def insert_fts(
     )
 
 
+def fts_match_query(query: str) -> str:
+    """Turn free text into an FTS5 MATCH expression that cannot be a syntax error.
+
+    Every whitespace-separated token becomes a quoted phrase (an inner " is
+    doubled), so `useTranscript.ts`, `foo-bar`, `qs_pty::PtyRegistry` or
+    `calc(` search for their words instead of being read as FTS5 syntax. All
+    tokens are required; a trailing * keeps its prefix meaning.
+    """
+    terms = []
+    for token in query.split():
+        prefix = len(token) > 1 and token.endswith("*")
+        if prefix:
+            token = token[:-1]
+        phrase = '"' + token.replace('"', '""') + '"'
+        terms.append(phrase + "*" if prefix else phrase)
+    return " ".join(terms)
+
+
 def search_fts(conn: sqlite3.Connection, query: str, limit: int = 20) -> list[dict]:
     """Search the FTS index using BM25 ranking."""
+    match = fts_match_query(query)
+    if not match:
+        return []
     rows = conn.execute(
         """SELECT file_path, symbol_name, symbol_type, language, content, rank
            FROM code_fts
            WHERE code_fts MATCH ?
            ORDER BY rank
            LIMIT ?""",
-        (query, limit),
+        (match, limit),
     ).fetchall()
     return [dict(r) for r in rows]
 

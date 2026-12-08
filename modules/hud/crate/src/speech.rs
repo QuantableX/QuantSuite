@@ -393,7 +393,7 @@ fn ensure_running(app: &AppHandle, speech: &Speech) -> Result<(), String> {
         let app_out = app.clone();
         std::thread::Builder::new()
             .name("quantvoice-stdout".into())
-            .spawn(move || read_stdout(app_out, stdout, tx_ready))
+            .spawn(move || read_stdout(app_out, stdout, tx_ready, pid))
             .map_err(|e| e.to_string())?;
         let app_err = app.clone();
         std::thread::Builder::new()
@@ -448,10 +448,19 @@ fn take_in_flight(params: &Value) -> bool {
     flag("recording") || flag("transcribing") || phase == "recording" || phase == "transcribing"
 }
 
+/// The engine entry, if it is still the process `pid`.
+fn take_proc(inner: &mut Inner, pid: u32) -> Option<Proc> {
+    if inner.proc.as_ref().is_some_and(|p| p.child.id() == pid) {
+        inner.proc.take()
+    } else {
+        None
+    }
+}
+
 /// Every line the engine prints: responses go to their waiters,
 /// notifications become `speech-*` events (and the state the status
-/// command reports).
-fn read_stdout(app: AppHandle, stdout: std::process::ChildStdout, tx_ready: mpsc::Sender<()>) {
+/// command reports). `pid` is the engine this reader belongs to.
+fn read_stdout(app: AppHandle, stdout: std::process::ChildStdout, tx_ready: mpsc::Sender<()>, pid: u32) {
     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
             if let Some(s) = app.try_state::<Speech>() {
@@ -490,6 +499,11 @@ fn read_stdout(app: AppHandle, stdout: std::process::ChildStdout, tx_ready: mpsc
                 inner.compute = params.get("compute").and_then(Value::as_str).map(str::to_string);
                 speech.recording.store(take_in_flight(&params), Ordering::SeqCst);
                 drop(inner);
+                // The engine ended the take at its length limit: its words go
+                // where a stop would have put them.
+                if params.get("ended").and_then(Value::as_str) == Some("limit") {
+                    speech.paste_next.store(speech.via_hotkey.load(Ordering::SeqCst), Ordering::SeqCst);
+                }
                 let _ = app.emit("speech-state", params);
             }
             "level" => {
@@ -537,12 +551,14 @@ fn read_stdout(app: AppHandle, stdout: std::process::ChildStdout, tx_ready: mpsc
             }
         }
     }
-    // EOF: the engine is gone.
+    // EOF: this reader's engine is gone. A restart may already have put a new
+    // engine in `inner.proc` (or `kill` took this one and reset the state):
+    // only an entry with this reader's pid is cleared, and its wait happens
+    // after the lock is released — waiting on a live engine under the lock
+    // hung every status, start and kill.
     if let Some(speech) = app.try_state::<Speech>() {
         let mut inner = lock(&speech.inner);
-        if let Some(mut p) = inner.proc.take() {
-            let _ = p.child.wait();
-        }
+        let Some(mut ours) = take_proc(&mut inner, pid) else { return };
         inner.ready = false;
         inner.configured = false;
         inner.phase = "offline".into();
@@ -550,6 +566,7 @@ fn read_stdout(app: AppHandle, stdout: std::process::ChildStdout, tx_ready: mpsc
         push_log(&mut inner, "[quantvoice] exited".into());
         drop(inner);
         speech.recording.store(false, Ordering::SeqCst);
+        let _ = ours.child.wait();
     }
     qs_core::processes::mark_stopped(&app, PROCESS_ID);
     let _ = app.emit("speech-state", json!({ "phase": "offline" }));
@@ -935,16 +952,44 @@ fn watch_hotkey(app: AppHandle) {
     });
 }
 
+/// A press while a take runs ends it (the second press of a tapped take).
+/// That press is used up: its release must not stop the take a second time —
+/// the flag stays up while the take is transcribed, and the second stop
+/// failed with "not recording" after every tapped take.
+fn press_ends_take(speech: &Speech) -> bool {
+    let mut pressed_at = lock(&speech.pressed_at);
+    if speech.recording.load(Ordering::SeqCst) {
+        *pressed_at = None;
+        return true;
+    }
+    *pressed_at = Some(Instant::now());
+    false
+}
+
+/// A release ends a hotkey take held for `HOLD` or longer (push-to-talk),
+/// once. A tap keeps recording until the next press.
+fn release_ends_take(speech: &Speech) -> bool {
+    if !speech.recording.load(Ordering::SeqCst) || !speech.via_hotkey.load(Ordering::SeqCst) {
+        return false;
+    }
+    let mut pressed_at = lock(&speech.pressed_at);
+    match *pressed_at {
+        Some(t) if t.elapsed() >= HOLD => {
+            *pressed_at = None;
+            true
+        }
+        _ => false,
+    }
+}
+
 fn on_press(app: &AppHandle) {
     let Some(speech) = app.try_state::<Speech>() else { return };
-    if speech.recording.load(Ordering::SeqCst) {
-        // A second press ends a toggled take.
+    if press_ends_take(&speech) {
         if let Err(e) = stop_recording(&speech) {
             let _ = app.emit("speech-error", json!({ "message": e }));
         }
         return;
     }
-    *lock(&speech.pressed_at) = Some(Instant::now());
     if let Err(e) = start_recording(app, &speech, true) {
         let _ = app.emit("speech-error", json!({ "message": e }));
     }
@@ -952,16 +997,11 @@ fn on_press(app: &AppHandle) {
 
 fn on_release(app: &AppHandle) {
     let Some(speech) = app.try_state::<Speech>() else { return };
-    if !speech.recording.load(Ordering::SeqCst) || !speech.via_hotkey.load(Ordering::SeqCst) {
-        return;
-    }
-    let held = lock(&speech.pressed_at).map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
-    if held >= HOLD {
+    if release_ends_take(&speech) {
         if let Err(e) = stop_recording(&speech) {
             let _ = app.emit("speech-error", json!({ "message": e }));
         }
     }
-    // A tap keeps recording until the next press.
 }
 
 // ── Putting the words at the cursor ──
@@ -1244,5 +1284,57 @@ mod tests {
         assert!(held.starts_with("Ctrl+Shift+Space is held by another program"), "{held}");
         assert!(held.contains("as soon as it is free"));
         assert_eq!(hotkey_problem("Ctrl+Nope", "Couldn't recognize \"Nope\" as a valid key"), "Ctrl+Nope: Couldn't recognize \"Nope\" as a valid key");
+    }
+
+    fn hotkey_take(pressed: Duration) -> Speech {
+        let speech = Speech::default();
+        speech.recording.store(true, Ordering::SeqCst);
+        speech.via_hotkey.store(true, Ordering::SeqCst);
+        *lock(&speech.pressed_at) = Instant::now().checked_sub(pressed);
+        speech
+    }
+
+    #[test]
+    fn the_press_that_ends_a_tapped_take_does_not_stop_it_again_on_release() {
+        // Tapped long ago, still recording: the second press stops it...
+        let speech = hotkey_take(HOLD * 3);
+        assert!(press_ends_take(&speech));
+        // ...and its release, with the flag still up while the take is
+        // transcribed, must not send a second stop.
+        assert!(!release_ends_take(&speech));
+    }
+
+    #[test]
+    fn a_held_take_stops_once_on_release_and_a_tap_keeps_recording() {
+        let held = hotkey_take(HOLD * 2);
+        assert!(release_ends_take(&held));
+        assert!(!release_ends_take(&held), "one stop per press");
+
+        let tapped = hotkey_take(Duration::ZERO);
+        assert!(!release_ends_take(&tapped), "a tap keeps recording until the next press");
+
+        let idle = Speech::default();
+        assert!(!press_ends_take(&idle), "a press with no take starts one");
+        assert!(lock(&idle.pressed_at).is_some());
+    }
+
+    #[test]
+    fn an_old_reader_never_takes_a_newer_engine() {
+        let mut cmd = if cfg!(windows) { Command::new("cmd") } else { Command::new("cat") };
+        if cfg!(windows) {
+            cmd.args(["/C", "more"]);
+        }
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).spawn().expect("a child to stand in for the engine");
+        let stdin = child.stdin.take().expect("stdin");
+        let pid = child.id();
+        let mut inner = Inner { proc: Some(Proc { child, stdin }), ..Default::default() };
+
+        assert!(take_proc(&mut inner, pid.wrapping_add(1)).is_none(), "another engine's reader leaves it alone");
+        assert!(inner.proc.is_some());
+        let mut ours = take_proc(&mut inner, pid).expect("its own reader takes it");
+        assert!(inner.proc.is_none());
+        drop(ours.stdin);
+        let _ = ours.child.kill();
+        let _ = ours.child.wait();
     }
 }

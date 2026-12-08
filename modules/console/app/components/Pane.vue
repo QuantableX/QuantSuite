@@ -20,6 +20,7 @@ import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMoun
 import { qs, useTauriEvent } from '@quantsuite/core'
 import type { Terminal } from '@xterm/xterm'
 import { useAnsiPalette } from '../composables/useAnsiPalette'
+import { quotePathForShell } from '../utils/shell-quote'
 
 const props = withDefaults(
   defineProps<{
@@ -425,12 +426,23 @@ async function onPastePane(event: ClipboardEvent) {
     const path = await qs.console.savePastedImage(btoa(binary), extension)
     const id = sessionId.value
     if (!id || exited.value) return
+    const quoted = quotePathForShell(path, await sessionShell(id))
     const bracketed = term?.modes.bracketedPasteMode ?? false
-    const payload = bracketed ? `\x1b[200~"${path}"\x1b[201~` : `"${path}" `
+    const payload = bracketed ? `\x1b[200~${quoted}\x1b[201~` : `${quoted} `
     await qs.console.write(id, payload)
     term?.focus()
   } catch (e) {
     emit('failed', `The pasted image could not be saved: ${e instanceof Error ? e.message : String(e)}`)
+  }
+}
+
+/** The session's shell, so a path is quoted the way that shell reads it. */
+async function sessionShell(id: string): Promise<string | null> {
+  if (props.shell) return props.shell
+  try {
+    return (await qs.console.listSessions()).find((s) => s.id === id)?.shell ?? null
+  } catch {
+    return null
   }
 }
 
@@ -442,7 +454,7 @@ async function attachFile() {
     const path = typeof picked === 'string' ? picked : null
     const id = sessionId.value
     if (path && id && !exited.value) {
-      await qs.console.write(id, `"${path}" `)
+      await qs.console.write(id, `${quotePathForShell(path, await sessionShell(id))} `)
       term?.focus()
     }
   } catch {

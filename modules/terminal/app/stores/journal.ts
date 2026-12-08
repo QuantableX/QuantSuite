@@ -44,6 +44,16 @@ function generateId(): string {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 8)
 }
 
+/**
+ * A number field as the form hands it over: `v-model.number` leaves `''` in a
+ * cleared input, and `5 + ''` saved the fee as the string "5" (the detail row's
+ * `toFixed` then threw). Numeric strings from such saves count as numbers.
+ */
+function finiteOr<T>(value: unknown, fallback: T): number | T {
+  const n = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN
+  return Number.isFinite(n) ? n : fallback
+}
+
 function calcPnl(trade: JournalTrade): { pnl: number; pnlPercent: number } {
   if (trade.exit === null) return { pnl: 0, pnlPercent: 0 }
   const direction = trade.side === 'long' ? 1 : -1
@@ -92,8 +102,9 @@ export const useJournalStore = defineStore('terminal/journal', () => {
   }
 
   // CRUD
-  function addTrade(data: Omit<JournalTrade, 'id' | 'pnl' | 'pnlPercent' | 'createdAt' | 'updatedAt'>) {
+  function addTrade(input: Omit<JournalTrade, 'id' | 'pnl' | 'pnlPercent' | 'createdAt' | 'updatedAt'>) {
     const now = new Date().toISOString()
+    const data = { ...input, exit: finiteOr(input.exit, null), fees: finiteOr(input.fees, 0) }
     const { pnl, pnlPercent } = data.exit !== null ? calcPnl(data as JournalTrade) : { pnl: null, pnlPercent: null }
     const trade: JournalTrade = {
       ...data,
@@ -112,6 +123,8 @@ export const useJournalStore = defineStore('terminal/journal', () => {
     const idx = trades.value.findIndex(t => t.id === id)
     if (idx === -1) return
     const updated: JournalTrade = { ...trades.value[idx], ...data, updatedAt: new Date().toISOString() } as JournalTrade
+    updated.exit = finiteOr(updated.exit, null)
+    updated.fees = finiteOr(updated.fees, 0)
     if (updated.exit !== null) {
       const { pnl, pnlPercent } = calcPnl(updated)
       updated.pnl = pnl
@@ -120,6 +133,7 @@ export const useJournalStore = defineStore('terminal/journal', () => {
       // Exit was cleared — the trade is open again, so the old realized PnL goes
       updated.pnl = null
       updated.pnlPercent = null
+      updated.status = 'open'
     }
     trades.value[idx] = updated
     saveToStorage()
@@ -136,7 +150,7 @@ export const useJournalStore = defineStore('terminal/journal', () => {
     const trade = { ...trades.value[idx] } as JournalTrade
     trade.exit = exitPrice
     trade.status = 'closed'
-    if (fees !== undefined) trade.fees = trade.fees + fees
+    if (fees !== undefined) trade.fees = finiteOr(trade.fees, 0) + finiteOr(fees, 0)
     trade.updatedAt = new Date().toISOString()
     const { pnl, pnlPercent } = calcPnl(trade)
     trade.pnl = pnl
