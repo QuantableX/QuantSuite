@@ -2,7 +2,6 @@
 import { useWorkspacesStore } from '../../../stores/workspaces'
 import { useAppStore } from '../../../stores/app'
 import { inActiveKeepAliveTree } from '@quantsuite/core'
-import { invoke } from '@tauri-apps/api/core'
 
 const workspacesStore = useWorkspacesStore()
 const appStore = useAppStore()
@@ -15,12 +14,8 @@ const appStore = useAppStore()
 const searchRef = ref<{ arm: () => void; disarm: () => void } | null>(null)
 
 async function openSearchResult(path: string) {
-  try {
-    const content = await invoke<string>('plugin:canvas|read_file', { path })
-    appStore.openTab(path, content)
-  } catch {
-    appStore.openTab(path, `// Could not read ${path}\n`)
-  }
+  // Read-only when it cannot be read — never a stand-in text a save would write.
+  await appStore.openFileTab(path)
   if (!appStore.editorVisible) appStore.toggleEditor()
 }
 

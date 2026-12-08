@@ -250,6 +250,8 @@ export interface EditorTab {
   isDirty: boolean
   cursorPosition: { line: number; column: number }
   language: string
+  /** The file could not be read: the tab shows why and never saves. */
+  readOnly?: boolean
 }
 
 // ============= Terminal Types =============

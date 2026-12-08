@@ -10,7 +10,7 @@
  */
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
-import { bus, qs, samePath } from '@quantsuite/core'
+import { bus, movedPath, pathBelow, qs, samePath } from '@quantsuite/core'
 import type { EditorMarker } from '@quantsuite/ui'
 import type { CodeSession, CodeTab, EditorGroup, PanelTab, TabKind } from '../shared/types'
 
@@ -49,6 +49,9 @@ export function kindFor(path: string): TabKind {
 function fileNameOf(path: string): string {
   return path.split(/[/\\]/).pop() ?? path
 }
+
+/** The key the unsaved-buffer stash uses for a path. */
+const stashKey = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
 
 let counter = 0
 const nextId = (prefix: string) => `${prefix}-${++counter}`
@@ -105,6 +108,31 @@ export const useEditorStore = defineStore('code/editor', () => {
   const historyIndex = ref(-1)
   /** Set while back/forward drives the change, so it does not record itself. */
   let navigating = false
+
+  /**
+   * A close that would lose unsaved edits, waiting for the user's answer
+   * (Save / Don't Save / Cancel — the page shows it). `keep` is the tab
+   * "Close others" keeps; `group` means the whole group closes.
+   */
+  const pendingClose = ref<{ groupId: string; tabIds: string[]; keep: string | null; group: boolean } | null>(null)
+  /**
+   * A save refused because the file changed on disk since this tab loaded or
+   * last saved it (an agent, git, another editor). The page asks: Overwrite
+   * or Reload.
+   */
+  const saveConflict = ref<{ tabId: string; path: string; fileName: string } | null>(null)
+  /** The files `pendingClose` would lose edits in — what the question names. */
+  const pendingCloseNames = computed(() =>
+    pendingClose.value ? unsavedAmong(pendingClose.value.tabIds).map((t) => t.fileName) : []
+  )
+
+  /**
+   * Unsaved edits of tabs a view switch took off screen, by path. The switch
+   * cannot be cancelled — the explorer has already moved on — so instead of
+   * dropping them the store keeps them, and the file opens with them again
+   * (dirty) when it comes back, here or in another view. Memory only.
+   */
+  const unsaved = new Map<string, { path: string; content: string; savedContent: string }>()
 
   // ---- Getters ----
   const activeGroup = computed<EditorGroup>(
@@ -240,16 +268,25 @@ export const useEditorStore = defineStore('code/editor', () => {
     // One buffer per path: if the file is already open in another group, that
     // buffer wins — over the disk AND over content the caller read, both of
     // which would silently revert unsaved edits the other group is holding.
+    // So do edits a view switch put aside (`unsaved`).
     const openElsewhere = opts.readOnly
       ? undefined
       : groups.value.flatMap((g) => g.tabs).find((t) => !t.readOnly && samePath(t.path, path))
+    const kept = opts.readOnly || openElsewhere ? undefined : unsaved.get(stashKey(path))
+    let unreadable = false
     if (openElsewhere) {
       content = openElsewhere.content
+    } else if (kept) {
+      content = kept.content
+      unsaved.delete(stashKey(path))
     } else if (content == null) {
       try {
         content = await qs.files.readFile(path)
-      } catch {
-        content = `// Could not read ${fileNameOf(path)}\n`
+      } catch (e) {
+        // Not text, or not readable right now (locked). The tab says so and
+        // is read-only: saving this stand-in would replace the real file.
+        content = `Could not read ${fileNameOf(path)}: ${String(e)}\n`
+        unreadable = true
       }
     }
 
@@ -260,11 +297,11 @@ export const useEditorStore = defineStore('code/editor', () => {
       content,
       // Dirty state must carry over too: a buffer with unsaved edits opened in
       // a second group is dirty there as well, not "clean at the edited text".
-      savedContent: openElsewhere ? openElsewhere.savedContent : content,
+      savedContent: openElsewhere ? openElsewhere.savedContent : kept ? kept.savedContent : content,
       language: opts.language ?? languageFor(path),
       kind,
       pinned: false,
-      readOnly: opts.readOnly ?? false,
+      readOnly: (opts.readOnly ?? false) || unreadable,
       // A `.md` opens rendered, the way QuantCanvas' file window opens one —
       // a document is more often opened to be read than to be edited, and the
       // toggle sits one click away in the breadcrumb bar.
@@ -293,11 +330,36 @@ export const useEditorStore = defineStore('code/editor', () => {
     persistSession()
   }
 
-  function closeTab(groupId: string, tabId: string): void {
+  /**
+   * The tabs among `tabIds` whose close would lose edits: dirty, and no tab
+   * outside the set (the same file in the other split) keeps the buffer. One
+   * per path.
+   */
+  function unsavedAmong(tabIds: string[]): CodeTab[] {
+    const closing = new Set(tabIds)
+    const all = groups.value.flatMap((g) => g.tabs)
+    const out: CodeTab[] = []
+    for (const tab of all) {
+      if (!closing.has(tab.id) || tab.readOnly || !isDirty(tab)) continue
+      const keptElsewhere = all.some((t) => !closing.has(t.id) && !t.readOnly && samePath(t.path, tab.path))
+      if (!keptElsewhere && !out.some((t) => samePath(t.path, tab.path))) out.push(tab)
+    }
+    return out
+  }
+
+  /**
+   * Close a tab. One with unsaved edits waits for the user (`pendingClose`)
+   * unless `force` — the answer, or a file that is gone from disk.
+   */
+  function closeTab(groupId: string, tabId: string, opts: { force?: boolean } = {}): void {
     const group = groupById(groupId)
     if (!group) return
     const index = group.tabs.findIndex((t) => t.id === tabId)
     if (index === -1) return
+    if (!opts.force && unsavedAmong([tabId]).length) {
+      pendingClose.value = { groupId, tabIds: [tabId], keep: null, group: false }
+      return
+    }
 
     group.tabs.splice(index, 1)
     if (group.activeTabId === tabId) {
@@ -313,11 +375,42 @@ export const useEditorStore = defineStore('code/editor', () => {
     persistSession()
   }
 
-  function closeOthers(groupId: string, tabId: string): void {
+  function closeOthers(groupId: string, tabId: string, opts: { force?: boolean } = {}): void {
     const group = groupById(groupId)
     if (!group) return
-    group.tabs = group.tabs.filter((t) => t.id === tabId || t.pinned)
-    group.activeTabId = tabId
+    const closing = group.tabs.filter((t) => t.id !== tabId && !t.pinned).map((t) => t.id)
+    if (!opts.force && unsavedAmong(closing).length) {
+      pendingClose.value = { groupId, tabIds: closing, keep: tabId, group: false }
+      return
+    }
+    closeOthersNow(groupId, closing, tabId)
+  }
+
+  /** The user's answer to `pendingClose`. */
+  async function resolvePendingClose(choice: 'save' | 'discard' | 'cancel'): Promise<void> {
+    const pending = pendingClose.value
+    pendingClose.value = null
+    if (!pending || choice === 'cancel') return
+    if (choice === 'save') {
+      for (const tab of unsavedAmong(pending.tabIds)) {
+        // A save that was refused (changed on disk) or failed keeps every tab
+        // open: those edits exist nowhere else.
+        if (!(await saveTab(tab.id))) return
+      }
+    }
+    if (pending.group) closeGroup(pending.groupId, { force: true })
+    else if (pending.keep) closeOthersNow(pending.groupId, pending.tabIds, pending.keep)
+    else closeTab(pending.groupId, pending.tabIds[0]!, { force: true })
+  }
+
+  /** Close exactly `tabIds` — the ids asked about, not "every other tab now":
+   *  a tab opened while the question was up was never part of it. */
+  function closeOthersNow(groupId: string, tabIds: string[], keep: string): void {
+    const group = groupById(groupId)
+    if (!group) return
+    const gone = new Set(tabIds)
+    group.tabs = group.tabs.filter((t) => !gone.has(t.id))
+    if (group.tabs.some((t) => t.id === keep)) group.activeTabId = keep
     persistSession()
   }
 
@@ -444,10 +537,15 @@ export const useEditorStore = defineStore('code/editor', () => {
     persistSession()
   }
 
-  function closeGroup(groupId: string): void {
+  function closeGroup(groupId: string, opts: { force?: boolean } = {}): void {
     if (groups.value.length <= 1) return
     const index = groups.value.findIndex((g) => g.id === groupId)
     if (index === -1) return
+    const tabIds = groups.value[index]!.tabs.map((t) => t.id)
+    if (!opts.force && unsavedAmong(tabIds).length) {
+      pendingClose.value = { groupId, tabIds, keep: null, group: true }
+      return
+    }
     groups.value.splice(index, 1)
     if (activeGroupId.value === groupId) {
       activeGroupId.value = groups.value[Math.max(0, index - 1)]!.id
@@ -461,41 +559,132 @@ export const useEditorStore = defineStore('code/editor', () => {
 
   // ---- Disk ----
 
-  /** Write a tab to disk. The one place this module touches the filesystem. */
-  async function saveTab(tabId: string): Promise<void> {
-    for (const group of groups.value) {
-      const tab = group.tabs.find((t) => t.id === tabId)
-      if (!tab || tab.kind === 'image' || tab.readOnly) continue
-      try {
-        await qs.files.writeFile(tab.path, tab.content)
-        // Every copy of this file across the splits is clean now.
-        for (const g of groups.value) {
-          for (const t of g.tabs) {
-            if (samePath(t.path, tab.path)) t.savedContent = tab.content
-          }
+  /**
+   * Write a tab to disk. The one place this module writes the filesystem.
+   *
+   * The file is read first. When it no longer holds what this tab loaded or
+   * last saved — an agent, git or another editor wrote it since — the save is
+   * refused and `saveConflict` asks the user, instead of the stale buffer
+   * silently replacing the newer file. `force` is the user's "Overwrite".
+   * A file that is gone is written again. True when the file was written.
+   */
+  async function saveTab(tabId: string, opts: { force?: boolean } = {}): Promise<boolean> {
+    const tab = groups.value.flatMap((g) => g.tabs).find((t) => t.id === tabId)
+    if (!tab || tab.kind === 'image' || tab.readOnly) return false
+    // What is written, as it is now — typing during the awaits below must not
+    // be marked clean without having been written.
+    const { path, content } = tab
+    try {
+      if (!opts.force) {
+        let changed: boolean
+        try {
+          changed = (await qs.files.readFile(path)) !== tab.savedContent
+        } catch (e) {
+          // Gone: nothing to protect, it is written again. Unreadable now (no
+          // longer text, locked): not what this tab loaded, so ask.
+          changed = !String(e).startsWith('File does not exist:')
         }
-        void bus.emit('code.file.saved', { path: tab.path })
-        // The Timeline's feed: one snapshot per save, deduped in the backend.
-        void qs.files.timelineSnapshot(tab.path, tab.content).catch(() => {})
-        explorerRefreshKey.value++
-      } catch (e) {
-        console.error('[code] save failed', e)
+        if (changed) {
+          saveConflict.value = { tabId, path, fileName: tab.fileName }
+          return false
+        }
       }
-      return
+      await qs.files.writeFile(path, content)
+      // Every copy of this file across the splits is clean now.
+      for (const g of groups.value) {
+        for (const t of g.tabs) {
+          if (!t.readOnly && samePath(t.path, path)) t.savedContent = content
+        }
+      }
+      void bus.emit('code.file.saved', { path })
+      // The Timeline's feed: one snapshot per save, deduped in the backend.
+      void qs.files.timelineSnapshot(path, content).catch(() => {})
+      explorerRefreshKey.value++
+      return true
+    } catch (e) {
+      console.error('[code] save failed', e)
+      return false
     }
   }
 
   async function saveAll(): Promise<void> {
     const dirty = groups.value.flatMap((g) => g.tabs.filter(isDirty))
-    for (const tab of dirty) await saveTab(tab.id)
+    for (const tab of dirty) {
+      // The same file in both splits is clean after its first save.
+      if (!isDirty(tab)) continue
+      // One question at a time: stop at a file that changed on disk.
+      if (!(await saveTab(tab.id)) && saveConflict.value) return
+    }
   }
 
-  /** A file vanished from disk — drop every tab showing it. */
-  function forgetPath(path: string): void {
-    for (const group of groups.value) {
-      const tab = group.tabs.find((t) => samePath(t.path, path))
-      if (tab) closeTab(group.id, tab.id)
+  /** The user's answer to `saveConflict`. */
+  async function resolveSaveConflict(choice: 'overwrite' | 'reload' | 'cancel'): Promise<void> {
+    const conflict = saveConflict.value
+    saveConflict.value = null
+    if (!conflict || choice === 'cancel') return
+    if (choice === 'overwrite') {
+      await saveTab(conflict.tabId, { force: true })
+      return
     }
+    // Reload: the file as it is on disk now, in every tab showing it — the
+    // edits made here are dropped, which is what the user chose.
+    try {
+      const text = await qs.files.readFile(conflict.path)
+      for (const g of groups.value) {
+        for (const t of g.tabs) {
+          if (!t.readOnly && samePath(t.path, conflict.path)) {
+            t.content = text
+            t.savedContent = text
+          }
+        }
+      }
+    } catch (e) {
+      console.error('[code] reload failed', e)
+    }
+  }
+
+  /**
+   * A file or folder vanished from disk — drop every tab showing it or
+   * something inside it, and any edits put aside for those files.
+   */
+  function forgetPath(path: string): void {
+    for (const group of [...groups.value]) {
+      for (const tab of group.tabs.filter((t) => pathBelow(t.path, path) !== null)) {
+        closeTab(group.id, tab.id, { force: true })
+      }
+    }
+    for (const [key, buffer] of [...unsaved]) {
+      if (pathBelow(buffer.path, path) !== null) unsaved.delete(key)
+    }
+  }
+
+  /**
+   * A file or folder was renamed or moved: every tab showing it, or something
+   * inside it, follows — so its next save writes the new path instead of
+   * bringing the old name back. The history and put-aside edits follow too.
+   */
+  function renamePath(from: string, to: string): void {
+    for (const group of groups.value) {
+      for (const tab of group.tabs) {
+        const next = tab.readOnly ? null : movedPath(tab.path, from, to)
+        if (next === null) continue
+        tab.path = next
+        tab.fileName = fileNameOf(next)
+        if (tab.kind === 'text' && languageFor(next) !== 'image') tab.language = languageFor(next)
+      }
+    }
+    history.value = history.value.map((p) => movedPath(p, from, to) ?? p)
+    for (const [key, buffer] of [...unsaved]) {
+      const next = movedPath(buffer.path, from, to)
+      if (next === null) continue
+      unsaved.delete(key)
+      unsaved.set(stashKey(next), { ...buffer, path: next })
+    }
+    // Diagnostics are reported per model, and the model is the path: the
+    // moved files report again under their new one.
+    const markers = new Map([...markersByPath.value].filter(([p]) => pathBelow(p, from) === null))
+    if (markers.size !== markersByPath.value.size) markersByPath.value = markers
+    persistSession()
   }
 
   function setCursorLine(line: number): void {
@@ -533,6 +722,8 @@ export const useEditorStore = defineStore('code/editor', () => {
   const MAX_WORKSPACES = 12
 
   let saveTimer: ReturnType<typeof setTimeout> | null = null
+  /** The view the pending `saveTimer` write is for. */
+  let saveTimerKey: string | null = null
   let sessionReady = false
   /**
    * Which restore run is current. At startup two `syncWorkspace` calls can
@@ -565,23 +756,55 @@ export const useEditorStore = defineStore('code/editor', () => {
     const key = workspacePath.value
     if (!key || !sessionReady) return
     if (saveTimer) clearTimeout(saveTimer)
-    saveTimer = setTimeout(async () => {
-      try {
-        const all = (await qs.core.getSetting<Record<string, CodeSession>>(SETTINGS_SCOPE, SESSION_KEY)) ?? {}
-        delete all[key]
-        all[key] = snapshot()
-        const keys = Object.keys(all)
-        for (const stale of keys.slice(0, Math.max(0, keys.length - MAX_WORKSPACES))) delete all[stale]
-        await qs.core.setSetting(SETTINGS_SCOPE, SESSION_KEY, all)
-      } catch {
-        // Browser development, or no backend — the session is a convenience.
-      }
+    saveTimerKey = key
+    saveTimer = setTimeout(() => {
+      saveTimer = null
+      void writeSession(key, snapshot())
     }, 600)
   }
 
-  /** Reopen what was open here last time. Silent when there is nothing. */
+  /**
+   * A pending session write goes out now. Called before the tabs are replaced
+   * by another view's: the timer would otherwise snapshot THOSE tabs and file
+   * them under this view's key.
+   */
+  function flushSession(): void {
+    if (!saveTimer || !saveTimerKey) return
+    clearTimeout(saveTimer)
+    saveTimer = null
+    void writeSession(saveTimerKey, snapshot())
+  }
+
+  async function writeSession(key: string, session: CodeSession): Promise<void> {
+    try {
+      const all = (await qs.core.getSetting<Record<string, CodeSession>>(SETTINGS_SCOPE, SESSION_KEY)) ?? {}
+      delete all[key]
+      all[key] = session
+      const keys = Object.keys(all)
+      for (const stale of keys.slice(0, Math.max(0, keys.length - MAX_WORKSPACES))) delete all[stale]
+      await qs.core.setSetting(SETTINGS_SCOPE, SESSION_KEY, all)
+    } catch {
+      // Browser development, or no backend — the session is a convenience.
+    }
+  }
+
+  /**
+   * Reopen what was open here last time. Silent when there is nothing.
+   *
+   * Unsaved edits of the view being left are put aside (`unsaved`), not
+   * dropped: they come back with their files.
+   */
   async function restoreSession(path: string | null): Promise<void> {
     const gen = ++restoreGen
+    flushSession()
+    for (const tab of groups.value.flatMap((g) => g.tabs)) {
+      if (!tab.readOnly && tab.kind === 'text' && isDirty(tab)) {
+        unsaved.set(stashKey(tab.path), { path: tab.path, content: tab.content, savedContent: tab.savedContent })
+      }
+    }
+    // Questions about tabs that are going away are moot.
+    pendingClose.value = null
+    saveConflict.value = null
     sessionReady = false
     groups.value = [emptyGroup()]
     activeGroupId.value = groups.value[0]!.id
@@ -645,6 +868,9 @@ export const useEditorStore = defineStore('code/editor', () => {
     wordWrap,
     minimap,
     workspacePath,
+    pendingClose,
+    saveConflict,
+    pendingCloseNames,
     // Getters
     activeGroup,
     activeTab,
@@ -663,6 +889,7 @@ export const useEditorStore = defineStore('code/editor', () => {
     setActiveTab,
     closeTab,
     closeOthers,
+    resolvePendingClose,
     togglePin,
     toggleMarkdownPreview,
     updateContent,
@@ -674,7 +901,9 @@ export const useEditorStore = defineStore('code/editor', () => {
     // Disk
     saveTab,
     saveAll,
+    resolveSaveConflict,
     forgetPath,
+    renamePath,
     // Diagnostics
     setMarkers,
     setCursorLine,

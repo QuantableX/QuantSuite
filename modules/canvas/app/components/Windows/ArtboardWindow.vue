@@ -113,7 +113,8 @@ async function create() {
   if (!name || !folder.value) return
   busy.value = true
   try {
-    const a = await invoke<Artboard>('plugin:canvas|design_write', { workspace: folder.value, name, html: starterHtml(name), artboard: null })
+    // `create`: a new artboard, never one that already has this name's id.
+    const a = await invoke<Artboard>('plugin:canvas|design_write', { workspace: folder.value, name, html: starterHtml(name), artboard: null, create: true })
     naming.value = false
     newName.value = ''
     setCfg({ artboard: a.id })

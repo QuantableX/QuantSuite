@@ -17,7 +17,7 @@
  */
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
-import { qs, samePath } from '@quantsuite/core'
+import { movedPath, pathBelow, qs, samePath } from '@quantsuite/core'
 import type { BookmarkEntry } from '../shared/types'
 
 let counter = 0
@@ -207,12 +207,31 @@ export const useBookmarksStore = defineStore('code/bookmarks', () => {
     persist()
   }
 
-  /** A file was deleted — its bookmarks go with it. */
+  /** A file or folder was deleted — the bookmarks in it go with it. */
   function forgetPath(path: string): void {
-    const stale = bookmarks.value.filter((b) => samePath(b.path, path))
+    const stale = bookmarks.value.filter((b) => pathBelow(b.path, path) !== null)
     if (!stale.length) return
     for (const b of stale) removeQuiet(b.id)
     persist()
+  }
+
+  /** A file or folder was renamed or moved — the bookmarks in it follow. */
+  function renamePath(from: string, to: string): void {
+    let changed = false
+    for (const b of bookmarks.value) {
+      const next = movedPath(b.path, from, to)
+      if (next === null) continue
+      // The decoration sat on the old path's model; the bookmark re-anchors at
+      // its last known line when the new path's model appears (`attach`).
+      const decId = decorations.get(b.id)
+      if (decId) {
+        modelFor(b.path)?.deltaDecorations([decId], [])
+        decorations.delete(b.id)
+      }
+      b.path = next
+      changed = true
+    }
+    if (changed) persist()
   }
 
   // ---- Persistence, per workspace ----
@@ -266,6 +285,7 @@ export const useBookmarksStore = defineStore('code/bookmarks', () => {
     remove,
     clearAll,
     forgetPath,
+    renamePath,
     load,
   }
 })

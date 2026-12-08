@@ -1,6 +1,8 @@
 import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { v4 as uuidv4 } from 'uuid'
+import { invoke } from '@tauri-apps/api/core'
+import { movedPath, pathBelow } from '@quantsuite/core'
 import type { EditorTab, NavHistoryEntry, ShellType } from '../shared/types'
 
 const IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'ico', 'bmp', 'avif'])
@@ -293,7 +295,8 @@ export const useAppStore = defineStore('canvas/app', () => {
     }
   }
 
-  function openTab(filePath: string, content: string): void {
+  /** `readOnly`: the file could not be read and `content` only says why. */
+  function openTab(filePath: string, content: string, opts: { readOnly?: boolean } = {}): void {
     const existingTab = activeEditorTabs.value.find(t => t.filePath === filePath)
     if (existingTab) {
       activeTabId.value = existingTab.id
@@ -310,11 +313,120 @@ export const useAppStore = defineStore('canvas/app', () => {
       isDirty: false,
       cursorPosition: { line: 1, column: 1 },
       language: detectLanguage(filePath),
+      readOnly: opts.readOnly ?? false,
     }
 
     activeEditorTabs.value.push(tab)
     activeTabId.value = tab.id
     pushNavHistory()
+  }
+
+  /**
+   * Read a file into a tab. One that cannot be read (not text, locked) opens
+   * read-only with the reason: a save of a stand-in text would replace the
+   * real file.
+   */
+  async function openFileTab(filePath: string): Promise<void> {
+    try {
+      openTab(filePath, await invoke<string>('plugin:canvas|read_file', { path: filePath }))
+    } catch (e) {
+      openTab(filePath, `Could not read ${extractFileName(filePath)}: ${String(e)}\n`, { readOnly: true })
+    }
+  }
+
+  // ---- Saving without losing anyone's edits ----
+
+  /**
+   * A question before edits could be lost, shown by the canvas layout's
+   * `CodeSavePrompt`: a save the disk refused ('conflict': overwrite / reload
+   * / cancel) or unsaved edits about to be closed ('close': save / discard /
+   * cancel). `answer` settles the promise `ask` returned.
+   */
+  const savePrompt = ref<{ kind: 'conflict' | 'close'; fileNames: string[]; answer: (choice: string) => void } | null>(null)
+  let promptSeq = 0
+
+  function ask(kind: 'conflict' | 'close', fileNames: string[]): Promise<string> {
+    // A question still open is cancelled — nothing is ever decided for the user.
+    savePrompt.value?.answer('cancel')
+    const id = ++promptSeq
+    return new Promise((resolve) => {
+      savePrompt.value = {
+        kind,
+        fileNames,
+        answer: (choice: string) => {
+          if (id === promptSeq) savePrompt.value = null
+          resolve(choice)
+        },
+      }
+    })
+  }
+
+  /**
+   * Write `content` to `filePath`, unless the file no longer holds
+   * `savedContent` — what the editor loaded or last saved: an agent, git or
+   * another editor wrote it since. Then the user decides. `written`: saved;
+   * `reloaded`: the user took the disk's text instead (the editor shows it,
+   * clean); null: nothing happened. A file that is gone is written again.
+   */
+  async function writeChecked(
+    filePath: string,
+    content: string,
+    savedContent: string
+  ): Promise<{ written: true } | { reloaded: string } | null> {
+    let changed: boolean
+    try {
+      changed = (await invoke<string>('plugin:canvas|read_file', { path: filePath })) !== savedContent
+    } catch (e) {
+      // Unreadable now (no longer text, locked) is not what was loaded either.
+      changed = !String(e).startsWith('File does not exist:')
+    }
+    if (changed) {
+      const choice = await ask('conflict', [extractFileName(filePath)])
+      if (choice === 'reload') {
+        try {
+          return { reloaded: await invoke<string>('plugin:canvas|read_file', { path: filePath }) }
+        } catch (e) {
+          console.error('Failed to reload file:', e)
+          return null
+        }
+      }
+      if (choice !== 'overwrite') return null
+    }
+    await invoke('plugin:canvas|write_file', { path: filePath, content })
+    return { written: true }
+  }
+
+  /** Save an editor-panel tab (checked against the disk). True when written. */
+  async function saveTab(tabId: string): Promise<boolean> {
+    const tab = activeEditorTabs.value.find(t => t.id === tabId)
+    if (!tab || tab.readOnly || tab.language === 'image') return false
+    const { filePath, content } = tab
+    try {
+      const result = await writeChecked(filePath, content, tab.savedContent)
+      if (!result) return false
+      if ('reloaded' in result) {
+        refreshTab(filePath, result.reloaded)
+        return false
+      }
+      notifyFileSaved(filePath, content)
+      return true
+    } catch (e) {
+      console.error('Failed to save file:', e)
+      return false
+    }
+  }
+
+  /** Close a panel tab; unsaved edits are asked about first. */
+  async function requestCloseTab(tabId: string): Promise<void> {
+    const tab = activeEditorTabs.value.find(t => t.id === tabId)
+    if (!tab) return
+    if (tab.isDirty && !tab.readOnly) {
+      const choice = await ask('close', [tab.fileName])
+      if (choice === 'cancel') return
+      // A refused or failed save keeps the tab: its edits exist nowhere else.
+      if (choice === 'save' && !(await saveTab(tabId))) return
+    }
+    closeTab(tabId)
   }
 
   function closeTab(tabId: string): void {
@@ -413,13 +525,29 @@ export const useAppStore = defineStore('canvas/app', () => {
   const lastDeletedFile = ref<{ filePath: string; ts: number } | null>(null)
 
   function notifyFileDeleted(filePath: string): void {
-    // Close matching sidebar editor tab
-    const tab = activeEditorTabs.value.find(t => pathsMatch(t.filePath, filePath))
-    if (tab) {
+    // Close the sidebar editor tabs showing it — or anything inside it, when
+    // it was a folder.
+    for (const tab of activeEditorTabs.value.filter(t => pathsMatch(t.filePath, filePath) || pathBelow(t.filePath, filePath) !== null)) {
       closeTab(tab.id)
     }
     // Signal canvas windows to close (FileWindow watches this)
     lastDeletedFile.value = { filePath, ts: Date.now() }
+  }
+
+  // A file or folder was renamed or moved — open files follow, so a save
+  // writes the new path instead of bringing the old name back.
+  const lastRenamedFile = ref<{ from: string; to: string; ts: number } | null>(null)
+
+  function notifyFileRenamed(from: string, to: string): void {
+    for (const tab of activeEditorTabs.value) {
+      const next = movedPath(tab.filePath, from, to)
+      if (next === null) continue
+      tab.filePath = next
+      tab.fileName = extractFileName(next)
+      if (tab.language !== 'image' && detectLanguage(next) !== 'image') tab.language = detectLanguage(next)
+    }
+    // Canvas windows showing a moved file follow too (FileWindow watches this).
+    lastRenamedFile.value = { from, to, ts: Date.now() }
   }
 
   return {
@@ -472,7 +600,12 @@ export const useAppStore = defineStore('canvas/app', () => {
     applyFontSize,
     applyTheme,
     openTab,
+    openFileTab,
     closeTab,
+    requestCloseTab,
+    saveTab,
+    savePrompt,
+    writeChecked,
     setActiveTab,
     updateTabContent,
     markTabClean,
@@ -484,5 +617,7 @@ export const useAppStore = defineStore('canvas/app', () => {
     pathsMatch,
     lastDeletedFile,
     notifyFileDeleted,
+    lastRenamedFile,
+    notifyFileRenamed,
   }
 })

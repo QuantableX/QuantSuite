@@ -330,20 +330,51 @@ pub async fn delete_file(path: String) -> Result<(), String> {
 pub async fn rename_file(old_path: String, new_path: String) -> Result<(), String> {
     let old_path = super::workspace::resolve_legacy_path(&old_path)?;
     let new_path = super::workspace::resolve_legacy_path(&new_path)?;
-    let src = Path::new(&old_path);
+    rename_path(Path::new(&old_path), Path::new(&new_path))
+}
+
+/// Rename or move, never over something that is already there.
+///
+/// `fs::rename` replaces an existing file without asking (on Windows it is
+/// `MoveFileEx` with `REPLACE_EXISTING`), so moving `a/util.ts` into `b/`
+/// used to delete `b/util.ts`. The one existing target allowed is the source
+/// itself: a case-only rename (`readme.md` → `README.md`) on a disk that
+/// ignores case.
+fn rename_path(src: &Path, dest: &Path) -> Result<(), String> {
     if !src.exists() {
-        return Err(format!("Source path does not exist: {}", old_path));
+        return Err(format!("Source path does not exist: {}", src.display()));
     }
-    let dest = Path::new(&new_path);
+    // `symlink_metadata`, not `exists`: a dangling link is still an entry
+    // the rename would replace.
+    if fs::symlink_metadata(dest).is_ok() && !same_entry(src, dest) {
+        return Err(format!("{} already exists", dest.display()));
+    }
     // Ensure destination parent exists
     if let Some(parent) = dest.parent() {
         if !parent.exists() {
             fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create parent dirs for {}: {}", new_path, e))?;
+                .map_err(|e| format!("Failed to create parent dirs for {}: {}", dest.display(), e))?;
         }
     }
     fs::rename(src, dest)
-        .map_err(|e| format!("Failed to rename {} -> {}: {}", old_path, new_path, e))
+        .map_err(|e| format!("Failed to rename {} -> {}: {}", src.display(), dest.display(), e))
+}
+
+/// Whether two paths that differ at most in case name the same entry.
+fn same_entry(a: &Path, b: &Path) -> bool {
+    let fold = |p: &Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
+    if fold(a) != fold(b) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((fs::metadata(a), fs::metadata(b)), (Ok(x), Ok(y)) if x.dev() == y.dev() && x.ino() == y.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -587,5 +618,48 @@ mod search_tests {
         let root = Path::new("/w");
         let o = SearchOptions { include: "[".into(), ..opts() };
         assert!(build_overrides(root, &o).is_err());
+    }
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    fn temp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("qs-canvas-rename-{name}-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_move_never_replaces_an_existing_file() {
+        let root = temp("move");
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::create_dir_all(root.join("b")).unwrap();
+        fs::write(root.join("a/util.ts"), "from a").unwrap();
+        fs::write(root.join("b/util.ts"), "from b").unwrap();
+        let err = rename_path(&root.join("a/util.ts"), &root.join("b/util.ts")).unwrap_err();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(fs::read_to_string(root.join("a/util.ts")).unwrap(), "from a");
+        assert_eq!(fs::read_to_string(root.join("b/util.ts")).unwrap(), "from b");
+        // A folder onto a folder is refused the same way.
+        fs::create_dir_all(root.join("b/a")).unwrap();
+        assert!(rename_path(&root.join("a"), &root.join("b/a")).is_err());
+        assert!(root.join("a/util.ts").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_free_target_and_a_case_only_rename_go_through() {
+        let root = temp("free");
+        fs::write(root.join("readme.md"), "doc").unwrap();
+        rename_path(&root.join("readme.md"), &root.join("sub/notes.md")).unwrap();
+        assert_eq!(fs::read_to_string(root.join("sub/notes.md")).unwrap(), "doc");
+        assert!(!root.join("readme.md").exists());
+        rename_path(&root.join("sub/notes.md"), &root.join("sub/NOTES.md")).unwrap();
+        let names: Vec<String> = fs::read_dir(root.join("sub")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, vec!["NOTES.md".to_string()]);
+        assert!(rename_path(&root.join("missing.md"), &root.join("x.md")).is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 }

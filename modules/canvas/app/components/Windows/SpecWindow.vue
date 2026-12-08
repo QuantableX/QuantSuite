@@ -416,6 +416,18 @@ async function changeStatus(spec: SpecFile, newStatus: SpecStatus) {
     return
   }
 
+  // Built on the spec as it is on disk now: an agent may have edited it since
+  // the board read it, and writing the board's copy would undo those edits.
+  let current = spec.rawContent
+  try {
+    current = await invoke<string>('plugin:canvas|read_file', { path: spec.path })
+  } catch (err) {
+    if (!String(err).startsWith('File does not exist:')) {
+      actionError.value = String(err)
+      return
+    }
+  }
+
   const updatedAt = new Date().toISOString()
 
   // Kept for the rollback below: nothing reloads the specs after this point.
@@ -426,7 +438,7 @@ async function changeStatus(spec: SpecFile, newStatus: SpecStatus) {
   spec.frontmatter.status = newStatus
   spec.frontmatter.updatedAt = updatedAt
 
-  let updated = updateSpecField(spec.rawContent, 'status', newStatus)
+  let updated = updateSpecField(current, 'status', newStatus)
   updated = updateSpecField(updated, 'updatedAt', updatedAt)
   spec.rawContent = updated
 

@@ -17,13 +17,8 @@ const appStore = useAppStore()
  */
 async function openRequestedFile(path: string | undefined) {
   if (!path) return
-  try {
-    const { invoke } = await import('@tauri-apps/api/core')
-    const content = await invoke<string>('plugin:canvas|read_file', { path })
-    appStore.openTab(path, content)
-  } catch {
-    appStore.openTab(path, `// Could not read ${path}\n`)
-  }
+  // Read-only when it cannot be read — never a stand-in text a save would write.
+  await appStore.openFileTab(path)
   if (!appStore.editorVisible) appStore.toggleEditor()
 }
 
@@ -149,5 +144,8 @@ useEventListener<KeyboardEvent>(activeWindow, 'keydown', (e) => {
   -->
   <div class="h-full overflow-hidden select-none" style="background: var(--qc-bg); color: var(--qc-text);">
     <slot />
+    <!-- The editor panel's and file windows' questions before edits could be
+         lost — QuantCode's prompt, fed by this module's store. -->
+    <CodeSavePrompt :question="appStore.savePrompt" @answer="(choice: string) => appStore.savePrompt?.answer(choice)" />
   </div>
 </template>

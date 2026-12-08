@@ -5,7 +5,6 @@
  * QuantCode needed the same editor, and two Monaco setups would have drifted
  * (docs/PLAN-QUANTSPACE.md). Behaviour here is unchanged.
  */
-import { invoke } from '@tauri-apps/api/core'
 import { useAppStore } from '../../../stores/app'
 import { marked } from 'marked'
 
@@ -41,24 +40,22 @@ function onCursor(position: { line: number; column: number }) {
   if (activeTab.value) activeTab.value.cursorPosition = position
 }
 
-async function saveFile(content: string) {
-  if (!activeTab.value) return
-  try {
-    await invoke('plugin:canvas|write_file', { path: activeTab.value.filePath, content })
-    appStore.markTabClean(activeTab.value.id)
-    appStore.notifyFileSaved(activeTab.value.filePath, content)
-  } catch (e) {
-    console.error('Failed to save file:', e)
-  }
+/**
+ * Ctrl+S. The store checks the disk first: a file changed outside since it was
+ * loaded is not overwritten without the user's say (Overwrite / Reload).
+ */
+async function saveFile() {
+  if (activeTabId.value) await appStore.saveTab(activeTabId.value)
 }
 
 function switchTab(tabId: string) {
   appStore.setActiveTab(tabId)
 }
 
+/** Unsaved edits are asked about before the tab goes. */
 function closeTab(tabId: string, e: Event) {
   e.stopPropagation()
-  appStore.closeTab(tabId)
+  void appStore.requestCloseTab(tabId)
 }
 </script>
 
@@ -149,6 +146,7 @@ function closeTab(tabId: string, e: Event) {
         :language="activeTab?.language ?? 'plaintext'"
         :theme="appStore.theme"
         :minimap="appStore.editorMinimap"
+        :read-only="activeTab?.readOnly ?? false"
         tokens="qc"
         @update:model-value="onEditorInput"
         @save="saveFile"

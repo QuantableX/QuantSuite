@@ -11,7 +11,8 @@
 // shell webview, which a headless test cannot assume.
 //
 //   node scripts/test-mcp-server.mjs [--url http://127.0.0.1:3101/mcp]
-//        [--workspace-dir <folder>]   test workspace folder (created if missing)
+//        [--workspace-dir <folder>]   test workspace folder: a new or empty one
+//                                     (created if missing; a non-empty one is refused)
 //        [--core-db <path>]           dev core.db — enables registry cleanup
 //        [--keep]                     keep the test workspace + registry entry
 //
@@ -37,6 +38,19 @@ const CORE_DB = argOf('--core-db', null)
 const KEEP = args.includes('--keep')
 const WS_NAME = path.basename(WS_DIR)
 
+// The test commits, merges, claims and deletes inside its workspace folder, so
+// it never runs in a folder with someone's work in it: --workspace-dir must be
+// new, empty, or a fixture an earlier run made (it carries FIXTURE_MARK; the
+// default folder is the script's own by name). Cleanup removes only what the
+// script made — a folder that was there before stays, emptied again.
+const FIXTURE_MARK = '.qs-mcp-testws'
+const WS_EXISTED = fs.existsSync(WS_DIR)
+const WS_OURS = !WS_EXISTED || !args.includes('--workspace-dir') || fs.existsSync(path.join(WS_DIR, FIXTURE_MARK))
+if (!WS_OURS && fs.readdirSync(WS_DIR).length) {
+  console.error(`--workspace-dir ${WS_DIR} exists and is not empty: the test commits, merges and deletes inside it. Give a new or empty folder.`)
+  process.exit(2)
+}
+
 // ── tiny harness ──────────────────────────────────────────────────────────
 let passed = 0
 let failed = 0
@@ -61,6 +75,19 @@ if (CORE_DB) {
   const { DatabaseSync } = await import('node:sqlite')
   coreDb = new DatabaseSync(CORE_DB)
 }
+/** Whether core.db listed the folder as a workspace before this run touched it. */
+function registeredAlready() {
+  if (!coreDb) return false
+  const norm = (p) => String(p ?? '').replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase()
+  const rows = coreDb.prepare("SELECT payload, subtitle FROM entities WHERE module = 'core' AND kind = 'workspace'").all()
+  return rows.some((row) => {
+    let folder = null
+    try { folder = JSON.parse(row.payload ?? 'null')?.path } catch { /* no payload */ }
+    return norm(folder || row.subtitle) === norm(WS_DIR)
+  })
+}
+// A folder that was the user's registered workspace before keeps its entry.
+const KEEP_REGISTRY = !WS_OURS && registeredAlready()
 function setModeAsUser(mode) {
   coreDb.prepare(
     "INSERT INTO settings (scope, key, value) VALUES ('mcp', ?, ?) ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value",
@@ -127,6 +154,7 @@ function git(cwd, ...a) {
 
 function setupWorkspaceFolder() {
   fs.mkdirSync(WS_DIR, { recursive: true })
+  fs.writeFileSync(path.join(WS_DIR, FIXTURE_MARK), 'QuantMCP test fixture (scripts/test-mcp-server.mjs) - safe to delete\n')
   fs.writeFileSync(
     path.join(WS_DIR, 'alpha.py'),
     'def alpha_function(x):\n    """The alpha marker symbol."""\n    return x * 2\n\n\nclass AlphaThing:\n    pass\n',
@@ -564,7 +592,9 @@ async function main() {
   for (const id of cardIds) await call('delete_kanban_card', { card_id: id })
   console.log(`  ok    deleted ${cardIds.length} test card(s)`)
   if (!KEEP) {
-    if (CORE_DB && b36) {
+    if (KEEP_REGISTRY) {
+      console.log('  note  the folder was a registered workspace before the test: its registry entry stays')
+    } else if (CORE_DB && b36) {
       try {
         const { DatabaseSync } = await import('node:sqlite')
         const db = new DatabaseSync(CORE_DB)
@@ -583,8 +613,14 @@ async function main() {
     } else {
       console.log('  note  test workspace stays registered (pass --core-db to clean the registry)')
     }
-    fs.rmSync(WS_DIR, { recursive: true, force: true })
-    console.log('  ok    removed test workspace folder')
+    if (WS_OURS) {
+      fs.rmSync(WS_DIR, { recursive: true, force: true })
+      console.log('  ok    removed test workspace folder')
+    } else {
+      // It was there (empty) before the run: everything in it is the test's.
+      for (const entry of fs.readdirSync(WS_DIR)) fs.rmSync(path.join(WS_DIR, entry), { recursive: true, force: true })
+      console.log('  ok    emptied the test workspace folder (it existed before the run, so it stays)')
+    }
   }
 
   // ── summary ──

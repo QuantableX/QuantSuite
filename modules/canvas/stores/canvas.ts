@@ -154,9 +154,21 @@ export const useCanvasStore = defineStore('canvas/canvas', () => {
     state.nextZIndex += 1
   }
 
+  /**
+   * Workspaces whose saved layout has been read. Until then the in-memory
+   * state is only the empty starting one: saving it would replace the real
+   * canvas.json (a quick A → B → A switch saved B's empty start while B was
+   * still loading), and a load that failed leaves the same empty state — two
+   * saves later the backup would be empty too. So nothing is saved for a
+   * workspace before its load succeeded.
+   */
+  const loaded = new Set<string>()
+
   async function loadCanvasState(workspaceId: string): Promise<void> {
     try {
       const folderPath = folderFor(workspaceId)
+      // No folder (General, or one the registry does not know yet): nothing
+      // was read, so nothing may be written for it either.
       if (!folderPath) {
         initCanvas(workspaceId)
         return
@@ -171,6 +183,7 @@ export const useCanvasStore = defineStore('canvas/canvas', () => {
       } else {
         initCanvas(workspaceId)
       }
+      loaded.add(workspaceId)
     } catch (error) {
       console.error(`Failed to load canvas state for workspace ${workspaceId}:`, error)
       initCanvas(workspaceId)
@@ -179,7 +192,7 @@ export const useCanvasStore = defineStore('canvas/canvas', () => {
 
   async function saveCanvasState(workspaceId: string): Promise<void> {
     const state = canvasStates.value.get(workspaceId)
-    if (!state) return
+    if (!state || !loaded.has(workspaceId)) return
 
     try {
       const folderPath = folderFor(workspaceId)

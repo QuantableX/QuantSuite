@@ -39,9 +39,27 @@ const emit = defineEmits<{
    * decides where it goes, which is what lets QuantCanvas, QuantConsole and
    * QuantCode share one explorer and keep their own tabs.
    */
-  (e: 'open', file: { path: string; content: string; kind: 'text' | 'image'; line?: number }): void
+  (
+    e: 'open',
+    file: {
+      path: string
+      content: string
+      kind: 'text' | 'image'
+      line?: number
+      /**
+       * Set when the file could not be read: `content` is then only a note,
+       * and a host that can save must not offer to write it over the file.
+       */
+      error?: string
+    }
+  ): void
   /** A file was deleted from disk, so the host can drop any tab showing it. */
   (e: 'deleted', path: string): void
+  /**
+   * A file or folder was renamed or moved on disk, so the host can move any
+   * tab showing it (or something inside it) along.
+   */
+  (e: 'renamed', move: { from: string; to: string }): void
   /**
    * The host's view changed: a workspace was picked or the General view
    * toggled. The MIDDLE AREA follows this (user, 2026-08-31) — QuantCode
@@ -234,6 +252,19 @@ const searchResults = ref<SearchMatch[]>([])
 const searching = ref(false)
 const searchError = ref<string | null>(null)
 const searchTruncated = ref(false)
+
+/**
+ * Why the last rename or move did not happen (the target exists, …), shown
+ * above the tree until dismissed or the next one goes through.
+ */
+const actionError = ref<string | null>(null)
+let actionErrorTimer: ReturnType<typeof setTimeout> | null = null
+function showActionError(message: string | null) {
+  if (actionErrorTimer) clearTimeout(actionErrorTimer)
+  actionErrorTimer = null
+  actionError.value = message
+  if (message) actionErrorTimer = setTimeout(() => (actionError.value = null), 8000)
+}
 const collapsedFiles = ref<Set<string>>(new Set())
 
 const filterOpen = ref(false)
@@ -537,8 +568,8 @@ async function openHit(hit: SearchMatch) {
   try {
     const content = await invoke<string>('plugin:canvas|read_file', { path: hit.path })
     emit('open', { path: hit.path, content, kind: 'text', line: hit.lineNumber })
-  } catch {
-    emit('open', { path: hit.path, content: '', kind: 'text', line: hit.lineNumber })
+  } catch (err) {
+    emit('open', { path: hit.path, content: '', kind: 'text', line: hit.lineNumber, error: String(err) })
   }
 }
 
@@ -587,12 +618,14 @@ async function openFile(node: FileNode) {
     return
   }
 
+  let readError = ''
   try {
     const content = await invoke<string>('plugin:canvas|read_file', { path: node.path })
     emit('open', { path: node.path, content, kind: 'text' })
     return
-  } catch {
+  } catch (err) {
     // Fall through — a relative path from demo data needs the workspace prefix.
+    readError = String(err)
   }
 
   try {
@@ -611,7 +644,7 @@ async function openFile(node: FileNode) {
     // Neither path resolved; say so in the buffer rather than opening nothing.
   }
 
-  emit('open', { path: node.path, content: `// Could not read ${node.name}\n`, kind: 'text' })
+  emit('open', { path: node.path, content: `// Could not read ${node.name}\n`, kind: 'text', error: readError })
 }
 
 async function onNewFileInFolder(node: FileNode) {
@@ -739,11 +772,16 @@ function onRowPointerDown(e: PointerEvent) {
       const fileName = srcNorm.split('/').pop()
       if (fileName && srcNorm !== tgtNorm) {
         const newPath = tgtNorm + '/' + fileName
+        const oldPath = dragSourcePath.value
         try {
-          await invoke('plugin:canvas|rename_file', { oldPath: dragSourcePath.value, newPath })
+          // Refused when the target folder already has an entry of this name.
+          await invoke('plugin:canvas|rename_file', { oldPath, newPath })
+          showActionError(null)
           loadFileTree()
+          emit('renamed', { from: oldPath, to: newPath })
         } catch (err) {
           console.error('Failed to move file:', err)
+          showActionError(`Could not move ${fileName}: ${String(err)}`)
         }
       }
     }
@@ -827,12 +865,16 @@ async function contextAction(action: string) {
       if (!newName || newName === node.name) return
       try {
         const parentDir = getParentDir(node.path)
-        await invoke('plugin:canvas|rename_file', {
-          oldPath: node.path,
-          newPath: parentDir + '/' + newName,
-        })
+        const newPath = parentDir + '/' + newName
+        // Refused when an entry of the new name already exists.
+        await invoke('plugin:canvas|rename_file', { oldPath: node.path, newPath })
+        showActionError(null)
         loadFileTree()
-      } catch { /* ignore */ }
+        emit('renamed', { from: node.path, to: newPath })
+      } catch (err) {
+        console.error('Failed to rename:', err)
+        showActionError(`Could not rename ${node.name}: ${String(err)}`)
+      }
       break
     }
     case 'delete': {
@@ -1220,6 +1262,9 @@ onUnmounted(() => {
       class="explorer-tree scrollbar-hover"
       @contextmenu="onTreeContextMenu"
     >
+      <p v-if="actionError" class="explorer-notice is-error" role="alert" @click="showActionError(null)">
+        {{ actionError }}
+      </p>
       <!-- Root folder group with guide line. General mode renders through
            the flat branch below instead: one synthetic root per workspace. -->
       <div v-if="workspaceName && !generalMode" class="explorer-root-group">
@@ -1958,6 +2003,22 @@ onUnmounted(() => {
 }
 
 .explorer-empty.is-error {
+  color: #f87171;
+}
+
+/* A rename or move that did not happen, and why. Click dismisses it. */
+.explorer-notice {
+  margin: 4px 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 0.75rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  background: color-mix(in srgb, #f87171 12%, transparent);
+}
+
+.explorer-notice.is-error {
   color: #f87171;
 }
 

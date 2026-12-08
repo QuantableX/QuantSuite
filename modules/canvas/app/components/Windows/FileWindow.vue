@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { invoke } from '@tauri-apps/api/core'
+import { movedPath, pathBelow } from '@quantsuite/core'
 import { marked } from 'marked'
 import { useAppStore, type Theme } from '../../../stores/app'
 import { useCanvasStore } from '../../../stores/canvas'
@@ -223,17 +224,35 @@ function updateTitle() {
   })
 }
 
+/**
+ * What this window loaded or last saved (or saw saved by another editor here)
+ * — a save checks the disk against it, so a file changed outside since is not
+ * overwritten without the user's say.
+ */
+let savedText = ''
+
 async function saveFile() {
   if (!fileConfig.value || !editorInstance) return
+  const path = fileConfig.value.filePath
   try {
     const content = editorInstance.getValue()
-    await invoke('plugin:canvas|write_file', {
-      path: fileConfig.value.filePath,
-      content,
-    })
+    const result = await appStore.writeChecked(path, content, savedText)
+    if (!result) return
+    if ('reloaded' in result) {
+      // The user took the disk's version: show it, clean.
+      savedText = result.reloaded
+      ignoreContentChange = true
+      editorInstance?.setValue(result.reloaded)
+      ignoreContentChange = false
+      isDirty.value = false
+      updateTitle()
+      if (isMarkdown.value) markdownHtml.value = await marked.parse(result.reloaded)
+      return
+    }
+    savedText = content
     isDirty.value = false
     updateTitle()
-    appStore.notifyFileSaved(fileConfig.value.filePath, content)
+    appStore.notifyFileSaved(path, content)
   } catch (e) {
     console.error('Failed to save file:', e)
   }
@@ -268,6 +287,7 @@ async function loadFile() {
       const content = await invoke<string>('plugin:canvas|read_file', {
         path: fileConfig.value.filePath,
       })
+      savedText = content
       if (kind === 'markdown') {
         markdownHtml.value = await marked.parse(content)
       }
@@ -296,7 +316,14 @@ onMounted(() => {
   loadFile()
 })
 
+/** Set while a rename moves this window to its file's new path: no reload. */
+let followingRename = false
+
 watch(() => fileConfig.value?.filePath, () => {
+  if (followingRename) {
+    followingRename = false
+    return
+  }
   editorInstance?.dispose()
   editorInstance = null
   resizeObserver?.disconnect()
@@ -314,6 +341,7 @@ watch(() => appStore.lastSavedFile, async (saved) => {
     editorInstance.setValue(saved.content)
     ignoreContentChange = false
   }
+  savedText = saved.content
   isDirty.value = false
   updateTitle()
   // Update markdown preview if applicable
@@ -322,14 +350,27 @@ watch(() => appStore.lastSavedFile, async (saved) => {
   }
 })
 
-// Close this canvas window when the file is deleted
+// Close this canvas window when the file (or a folder it is in) is deleted
 watch(() => appStore.lastDeletedFile, (deleted) => {
   if (!deleted || !fileConfig.value) return
-  if (!appStore.pathsMatch(fileConfig.value.filePath, deleted.filePath)) return
+  const path = fileConfig.value.filePath
+  if (!appStore.pathsMatch(path, deleted.filePath) && pathBelow(path, deleted.filePath) === null) return
   const wsId = workspacesStore.contentWorkspaceId
   if (wsId) {
     canvasStore.removeWindow(wsId, props.window.id)
   }
+})
+
+// Follow a rename or move of the file (or a folder it is in): the window keeps
+// its editor and unsaved edits, and its next save writes the new path.
+watch(() => appStore.lastRenamedFile, (renamed) => {
+  if (!renamed || !fileConfig.value) return
+  const next = movedPath(fileConfig.value.filePath, renamed.from, renamed.to)
+  const wsId = workspacesStore.contentWorkspaceId
+  if (next === null || next === fileConfig.value.filePath || !wsId) return
+  followingRename = true
+  canvasStore.updateWindow(wsId, props.window.id, { fileConfig: { ...fileConfig.value, filePath: next } })
+  updateTitle()
 })
 
 watch(() => appStore.theme, (t: Theme) => {
