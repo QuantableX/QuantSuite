@@ -124,8 +124,14 @@ def levels(block: np.ndarray) -> dict[str, Any]:
 class Recorder:
     """16 kHz mono float32 from one input device into memory."""
 
-    def __init__(self, on_level: Callable[[dict[str, Any]], None], device: int | str | None = None) -> None:
+    def __init__(
+        self,
+        on_level: Callable[[dict[str, Any]], None],
+        device: int | str | None = None,
+        on_full: Callable[[], None] | None = None,
+    ) -> None:
         self._on_level = on_level
+        self._on_full = on_full
         self._device = device
         self._chunks: list[np.ndarray] = []
         self._lock = threading.Lock()
@@ -151,12 +157,20 @@ class Recorder:
 
     def _callback(self, indata: np.ndarray, frames: int, _time: Any, _status: Any) -> None:
         block = np.ascontiguousarray(indata[:, 0], dtype=np.float32).copy()
+        full = False
         with self._lock:
             if self.samples < MAX_RECORD_SEC * SAMPLE_RATE:
                 self._chunks.append(block)
                 self.samples += block.size
-            else:
-                self.overflow = True
+            elif not self.overflow:
+                self.overflow = full = True
+        if full and self._on_full is not None:
+            # Once, and never the stop itself: the stream cannot be stopped
+            # from inside its own callback.
+            try:
+                self._on_full()
+            except Exception:  # noqa: BLE001 - must never kill the stream
+                pass
         now = time.time()
         if now - self._last_level >= LEVEL_INTERVAL:
             self._last_level = now
@@ -470,7 +484,13 @@ class Engine:
                 raise RuntimeError("already recording")
             self._gen += 1
             gen = self._gen
-            rec = Recorder(lambda lv: self._notify("level", lv), device=self._resolve_input())
+            rec = Recorder(
+                lambda lv: self._notify("level", lv),
+                device=self._resolve_input(),
+                on_full=lambda: threading.Thread(
+                    target=self._end_at_limit, args=(gen,), name="quantvoice-limit", daemon=True
+                ).start(),
+            )
             rec.start()
             self._rec = rec
         self._state("recording")
@@ -479,7 +499,19 @@ class Engine:
         return {"ok": True, "gen": gen}
 
     def stop(self, params: dict[str, Any]) -> dict[str, Any]:
+        return self._stop()
+
+    def _end_at_limit(self, gen: int) -> None:
+        """End take `gen` at MAX_RECORD_SEC, like a stop, and say why.
+
+        It used to run on with the audio past the limit silently dropped.
+        A take stopped or cancelled meanwhile is left alone."""
+        self._stop(only_gen=gen)
+
+    def _stop(self, only_gen: int | None = None) -> dict[str, Any]:
         with self._lock:
+            if only_gen is not None and (only_gen != self._gen or self._rec is None):
+                return {"ok": False}
             rec, self._rec = self._rec, None
             gen = self._gen
         if rec is None:
@@ -492,7 +524,15 @@ class Engine:
             return {"ok": True, "seconds": seconds}
         with self._lock:
             self._finals += 1
-        self._state("transcribing", detail=f"{seconds:.1f}s of audio")
+        if only_gen is None:
+            self._state("transcribing", detail=f"{seconds:.1f}s of audio")
+        else:
+            limit = f"{MAX_RECORD_SEC // 60} min" if MAX_RECORD_SEC >= 60 else f"{MAX_RECORD_SEC} s"
+            self._state(
+                "transcribing",
+                detail=f"The take reached the {limit} limit and was ended — transcribing {seconds:.1f}s of audio",
+                ended="limit",
+            )
         threading.Thread(target=self._final, args=(audio, gen), name="quantvoice-final", daemon=True).start()
         return {"ok": True, "seconds": seconds}
 
