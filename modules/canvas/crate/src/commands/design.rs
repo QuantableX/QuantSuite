@@ -166,15 +166,45 @@ pub fn list_in(dir: &Path) -> Vec<Artboard> {
     out
 }
 
-/// Creates or replaces a mockup; its comments stay.
-pub fn write_in(dir: &Path, id: Option<&str>, name: &str, html: &str) -> Result<Artboard, String> {
+/// The artboard a write goes to.
+///
+/// An explicit id is that artboard. Without one, the name's slug — but many
+/// names share a slug ("Landing page" and "landing-page"; every name without
+/// ASCII letters is "artboard"), so that id is only taken when it is free or
+/// already holds an artboard of this very name. Otherwise, and whenever
+/// `create` asks for a new artboard, the first free `<slug>-2`, `<slug>-3`, …
+/// — the way `moodboard::create_in` names boards.
+pub fn target_id(dir: &Path, id: Option<&str>, name: &str, create: bool) -> String {
+    let explicit = id.filter(|i| !i.trim().is_empty());
+    let base = slug(explicit.unwrap_or(name));
+    if explicit.is_some() && !create {
+        return base;
+    }
+    let taken = |id: &str| {
+        html_path(dir, id).exists() && (create || {
+            let stored = read_sidecar(dir, id).name;
+            let stored = if stored.trim().is_empty() { id.to_string() } else { stored };
+            !stored.trim().eq_ignore_ascii_case(name.trim())
+        })
+    };
+    let mut id = base.clone();
+    let mut n = 2;
+    while taken(&id) {
+        id = format!("{base}-{n}");
+        n += 1;
+    }
+    id
+}
+
+/// Creates or replaces the mockup `id`; its comments stay.
+fn write_at(dir: &Path, id: &str, name: &str, html: &str) -> Result<Artboard, String> {
     if html.trim().is_empty() {
         return Err("The mockup is empty.".into());
     }
     if html.len() > HTML_MAX {
         return Err(format!("The mockup is {} KB; at most {} KB.", html.len() / 1024, HTML_MAX / 1024));
     }
-    let id = slug(id.filter(|i| !i.trim().is_empty()).unwrap_or(name));
+    let id = id.to_string();
     fs::write(html_path(dir, &id), html).map_err(|e| format!("could not save the mockup: {e}"))?;
     let mut side = read_sidecar(dir, &id);
     if !name.trim().is_empty() {
@@ -247,11 +277,13 @@ pub fn design_read(app: AppHandle, workspace: Option<String>, artboard: String) 
 }
 
 #[tauri::command(async)]
-pub fn design_write(app: AppHandle, workspace: Option<String>, name: String, html: String, artboard: Option<String>) -> Result<Artboard, String> {
+pub fn design_write(app: AppHandle, workspace: Option<String>, name: String, html: String, artboard: Option<String>, create: Option<bool>) -> Result<Artboard, String> {
     let (folder, _) = self::workspace(&app, workspace.as_deref())?;
     let dir = design_dir(&folder)?;
-    let existed = html_path(&dir, &slug(artboard.as_deref().filter(|i| !i.trim().is_empty()).unwrap_or(&name))).exists();
-    let a = write_in(&dir, artboard.as_deref(), &name, &html)?;
+    // `create`: the canvas' "new artboard" — never lands on an existing one.
+    let id = target_id(&dir, artboard.as_deref(), &name, create.unwrap_or(false));
+    let existed = html_path(&dir, &id).exists();
+    let a = write_at(&dir, &id, &name, &html)?;
     emit(&app, &folder, &a.id, !existed);
     Ok(a)
 }
@@ -346,6 +378,11 @@ pub fn design_export(app: AppHandle, workspace: Option<String>, artboard: String
 mod tests {
     use super::*;
 
+    /// What `design_write` does without `create`.
+    fn write_in(dir: &Path, id: Option<&str>, name: &str, html: &str) -> Result<Artboard, String> {
+        write_at(dir, &target_id(dir, id, name, false), name, html)
+    }
+
     fn temp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("qs-design-test-{name}-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&d).unwrap();
@@ -384,6 +421,34 @@ mod tests {
         assert!(set_status_in(&dir, "other", "c1", "resolved", None).unwrap_err().contains("Artboards: landing-page"));
         assert!(write_in(&dir, None, "x", "  ").is_err());
         assert!(write_in(&dir, None, "x", &"a".repeat(HTML_MAX + 1)).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_artboard_never_replaces_another() {
+        let dir = temp("create");
+        let first = write_in(&dir, None, "Landing page", "<h1>Mine</h1>").unwrap();
+        assert_eq!(first.id, "landing-page");
+        // The canvas' "new artboard" with the same name: a second one.
+        let again = write_at(&dir, &target_id(&dir, None, "Landing page", true), "Landing page", "<h1>Starter</h1>").unwrap();
+        assert_eq!(again.id, "landing-page-2");
+        assert_eq!(fs::read_to_string(dir.join("landing-page.html")).unwrap(), "<h1>Mine</h1>");
+        // Another name with the same slug, by an agent without an id: a new one too.
+        let other = write_in(&dir, None, "Landing-Page", "<h1>Other</h1>").unwrap();
+        assert_eq!(other.id, "landing-page-3");
+        // Names without ASCII letters all slug to "artboard"; each keeps its own.
+        let a = write_in(&dir, None, "Übersicht ü", "<p>a</p>").unwrap();
+        let b = write_in(&dir, None, "ステップ", "<p>b</p>").unwrap();
+        let c = write_in(&dir, None, "日本", "<p>c</p>").unwrap();
+        assert_eq!((a.id.as_str(), b.id.as_str(), c.id.as_str()), ("bersicht", "artboard", "artboard-2"));
+        assert_eq!(fs::read_to_string(dir.join("artboard.html")).unwrap(), "<p>b</p>");
+        // Writing by name again still updates that artboard, as documented.
+        let same = write_in(&dir, None, "landing page", "<h1>Mine v2</h1>").unwrap();
+        assert_eq!(same.id, "landing-page");
+        assert_eq!(write_in(&dir, None, "日本", "<p>c2</p>").unwrap().id, "artboard-2");
+        assert_eq!(fs::read_to_string(dir.join("landing-page-2.html")).unwrap(), "<h1>Starter</h1>");
+        // An explicit id is that artboard, whatever the name.
+        assert_eq!(write_in(&dir, Some("landing-page-3"), "Renamed", "<h1>x</h1>").unwrap().id, "landing-page-3");
         let _ = fs::remove_dir_all(&dir);
     }
 

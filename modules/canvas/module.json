@@ -81,7 +81,11 @@
           },
           "artboard": {
             "type": "string",
-            "description": "The id of an artboard to replace (default: the id made from the name)."
+            "description": "The id of an artboard to replace. Default: the artboard with this name, else a new one whose id is made from the name (never another artboard that shares that id)."
+          },
+          "create": {
+            "type": "boolean",
+            "description": "true: always a new artboard, even when one with this name exists (default false)."
           }
         },
         "required": [
