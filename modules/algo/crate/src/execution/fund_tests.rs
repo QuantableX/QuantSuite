@@ -151,3 +151,30 @@ fn a_fund_keeps_what_its_split_leaves_as_its_own_cash() {
     assert_eq!(book(&store, acct, "f", CASH), h(&[("USDT", 300.0)]));
     assert!((value(&book(&store, acct, "f", "a")) - 700.0).abs() < 2.0);
 }
+
+#[test]
+fn a_system_that_left_the_fund_sells_to_the_others_and_its_book_empties() {
+    let conn = db();
+    let store = SqliteStore { conn: &conn };
+    let venue = MockSpot::new();
+    let acct = "acct-left";
+    venue.fund("SOL", 1.0);
+    venue.fund("ETH", 0.05);
+    store.set_holdings(&slice_owner("f", "a"), acct, &h(&[("SOL", 1.0)])).unwrap();
+    store.set_holdings(&slice_owner("f", "gone"), acct, &h(&[("ETH", 0.05)])).unwrap();
+    let f = fund("f", &[("a", Target::Hold("SOL".into()))], Some(&[("a", 1.0)]), true);
+    // The fund's books as attempt_fund reads them: its members', its cash and the one that left.
+    let books: BTreeMap<String, Holdings> = [("a", h(&[("SOL", 1.0)])), ("gone", h(&[("ETH", 0.05)])), (CASH, Holdings::new())]
+        .into_iter()
+        .map(|(m, b)| (m.to_string(), b))
+        .collect();
+    let (slices, _) = plan_fund(&books, &f, &refs(), "USDT").unwrap();
+    let mut b = batch(&store, acct, "2026-12-08", &[]);
+    b.slices = slices;
+    let out = run_batch(&Engine::default(), &store, &venue, &b).unwrap();
+    assert_eq!(out.record.status, RunStatus::Done, "{:?}", out.record.errors);
+    assert_eq!(venue.sent(), ["sell ETHUSDT", "buy SOLUSDT"]);
+    let gone = book(&store, acct, "f", "gone");
+    assert!(value(&gone).abs() < 1.0, "the leaver keeps at most rounding: {gone:?}");
+    assert!((value(&book(&store, acct, "f", "a")) - 400.0).abs() < 2.0);
+}

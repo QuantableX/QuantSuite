@@ -1047,6 +1047,8 @@ struct FundPrep {
     name: String,
     fund: Value,
     members: Vec<String>,
+    /// Member → book, the fund's cash and systems that left it included.
+    books: BTreeMap<String, Holdings>,
     slices: Vec<crate::execution::fund::SliceDay>,
     split_day: bool,
     first: bool,
@@ -1056,7 +1058,7 @@ struct FundPrep {
 /// One attempt at a fund's day. Every fund on the same account with the same run time and mode runs with it as
 /// one batch (`execution::fund::run_batch`): their trades are netted, only the difference reaches the venue.
 fn attempt_fund(app: &AppHandle<Wry>, row_id: &str, close: NaiveDate) -> Result<Option<RunRecord>, String> {
-    use crate::execution::fund::{self as fund_exec, Batch, FundInput, SliceDay, CASH, MIN_MOVE};
+    use crate::execution::fund::{self as fund_exec, Batch, FundInput, SliceDay, MIN_MOVE};
     let state = app.state::<AppState>();
     let store = SqliteStore { conn: &state.db };
     let (row, rows) = {
@@ -1182,9 +1184,11 @@ fn attempt_fund(app: &AppHandle<Wry>, row_id: &str, close: NaiveDate) -> Result<
             }
             slices.push(SliceDay { member: m.clone(), label, target: d.target, data_fresh: d.fresh.is_ok() });
         }
-        let books_empty = members.iter().map(String::as_str).chain([CASH]).all(|m| {
-            store.holdings(&fund_exec::slice_owner(fid, m), &exchange_id).map(|h| h.is_empty()).unwrap_or(false)
-        });
+        let books = {
+            let db = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
+            fund_books(&db, fid, &exchange_id, &members)?
+        };
+        let books_empty = books.values().all(|h| h.is_empty());
         let previous = {
             let db = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
             exec_store::previous_run(&db, &owner(&r.system_id), &close.to_string())?
@@ -1196,7 +1200,7 @@ fn attempt_fund(app: &AppHandle<Wry>, row_id: &str, close: NaiveDate) -> Result<
                 None => true,
             };
         let name = fund.get("name").and_then(Value::as_str).unwrap_or(fid).to_string();
-        preps.push(FundPrep { row_id: r.system_id.clone(), fund_id: fid.to_string(), name, fund, members, slices, split_day, first: books_empty, notes });
+        preps.push(FundPrep { row_id: r.system_id.clone(), fund_id: fid.to_string(), name, fund, members, books, slices, split_day, first: books_empty, notes });
     }
     if preps.is_empty() {
         return store.load_run(&day_id(row_id));
@@ -1204,14 +1208,22 @@ fn attempt_fund(app: &AppHandle<Wry>, row_id: &str, close: NaiveDate) -> Result<
 
     // Coins a slice still holds but no system scored today: the venue's mid.
     for p in &preps {
-        for m in p.members.iter().map(String::as_str).chain([CASH]) {
-            for asset in store.holdings(&fund_exec::slice_owner(&p.fund_id, m), &exchange_id)?.into_keys() {
+        for book in p.books.values() {
+            for asset in book.keys().cloned() {
                 if !prices.contains_key(&asset) && !asset.eq_ignore_ascii_case(quote) {
                     if let Some(mid) = public.instrument(&format!("{asset}/{quote}")).and_then(|i| public.order_book(&i)).ok().and_then(|b| b.mid()) {
                         prices.insert(asset, mid);
                     }
                 }
             }
+        }
+    }
+    // A fund whose systems changed (one joined without money, one left with money) splits today, once every
+    // book can be valued.
+    for p in preps.iter_mut() {
+        if !p.first && !p.split_day && fund_exec::membership_changed(&p.books, &p.members, &prices, quote) {
+            p.split_day = true;
+            p.notes.push("its systems changed: today is a split day, so the money moves to the new split".into());
         }
     }
     let account = if live { Some(live_venue(&state, &exchange_id, MarketType::Spot, 1.0)?) } else { None };
@@ -1230,23 +1242,22 @@ fn attempt_fund(app: &AppHandle<Wry>, row_id: &str, close: NaiveDate) -> Result<
                 booked(&db, &exchange_id, quote)?
             };
             let starting: f64 = preps.iter().filter(|p| p.first).map(amount).sum();
-            let new_cash = free - books - starting;
-            if new_cash >= MIN_MOVE {
+            // Systems trading alone on this account: a fixed capital they have not started with yet is theirs.
+            let (reserved, unknown) = {
+                let db = state.db.lock().map_err(|e| format!("Lock: {e}"))?;
+                solo_reserved(&db, &exchange_id)?
+            };
+            let new_cash = free - books - starting - reserved;
+            if unknown {
+                batch_notes.push("a system on this account trades a share of the balance: new money is not detected".into());
+            }
+            if new_cash >= MIN_MOVE && !unknown {
                 let funds: Vec<(String, f64, f64)> = preps
                     .iter()
                     .filter(|p| !p.first)
                     .map(|p| {
                         let mut missing = Vec::new();
-                        let value: f64 = p
-                            .members
-                            .iter()
-                            .map(String::as_str)
-                            .chain([CASH])
-                            .map(|m| {
-                                let h = store.holdings(&fund_exec::slice_owner(&p.fund_id, m), &exchange_id).unwrap_or_default();
-                                fund_exec::book_value(&h, &prices, quote, &mut missing)
-                            })
-                            .sum();
+                        let value: f64 = p.books.values().map(|h| fund_exec::book_value(h, &prices, quote, &mut missing)).sum();
                         (p.fund_id.clone(), p.fund.get("monthlyDeposit").and_then(Value::as_f64).unwrap_or(0.0), value)
                     })
                     .collect();
@@ -1290,14 +1301,7 @@ fn attempt_fund(app: &AppHandle<Wry>, row_id: &str, close: NaiveDate) -> Result<
             capital: amount(p),
             deposit,
         };
-        let books: BTreeMap<String, Holdings> = p
-            .members
-            .iter()
-            .map(String::as_str)
-            .chain([CASH])
-            .map(|m| Ok((m.to_string(), store.holdings(&fund_exec::slice_owner(&p.fund_id, m), &exchange_id)?)))
-            .collect::<Result<_, String>>()?;
-        let (plan, notes) = fund_exec::plan_fund(&books, &input, &prices, quote)?;
+        let (plan, notes) = fund_exec::plan_fund(&p.books, &input, &prices, quote)?;
         slices.extend(plan);
         let mut all = p.notes.clone();
         all.extend(notes);
@@ -1321,7 +1325,9 @@ fn attempt_fund(app: &AppHandle<Wry>, row_id: &str, close: NaiveDate) -> Result<
         slices,
         signal: json!({ "funds": planned_ok.iter().map(|p| json!({ "id": p.fund_id, "name": p.name })).collect::<Vec<_>>() }),
     };
-    let engine = run_engine(&state, &settings);
+    // The batch trades for every fund in it: the strictest limits of their rows, the highest paper costs.
+    let limits = batch_limits(&settings, batch_rows.iter().filter(|r| planned_ok.iter().any(|p| p.row_id == r.system_id)).map(|r| &r.settings));
+    let engine = run_engine(&state, &limits);
     let outcome = match &account {
         Some(venue) => fund_exec::run_batch(&engine, &store, venue.as_ref(), &batch)?,
         None => {
@@ -1332,8 +1338,8 @@ fn attempt_fund(app: &AppHandle<Wry>, row_id: &str, close: NaiveDate) -> Result<
                 &state.db,
                 &fund_exec::pool_owner(&exchange_id),
                 &exchange_id,
-                settings.paper_fee_pct / 100.0,
-                settings.paper_slippage_pct / 100.0,
+                limits.paper_fee_pct / 100.0,
+                limits.paper_slippage_pct / 100.0,
             );
             if store.load_run(&batch.run_id)?.is_none() {
                 for p in &planned_ok {
@@ -1356,11 +1362,96 @@ fn attempt_fund(app: &AppHandle<Wry>, row_id: &str, close: NaiveDate) -> Result<
         let extra = extras.remove(&p.fund_id).unwrap_or(Value::Null);
         let record = fund_exec::day_record(&day_id(&p.row_id), &owner(&p.row_id), &p.fund_id, &batch, &outcome, extra, notes);
         store.save_run(&record)?;
+        // Every slice's target of the day under its own owner: a portfolio system reads its last target from
+        // there tomorrow (`decide` → `portfolio_rebalance`), as it does when it trades alone.
+        for slice in &p.slices {
+            let owner_id = fund_exec::slice_owner(&p.fund_id, &slice.member);
+            store.save_run(&RunRecord {
+                id: format!("manual-{owner_id}-{close}"),
+                owner: owner_id,
+                target: slice.target.clone(),
+                signal: json!({ "poolRunId": outcome.record.id }),
+                holdings_before: None,
+                holdings_after: None,
+                notes: Vec::new(),
+                errors: Vec::new(),
+                cost: 0.0,
+                fees: 0.0,
+                ..record.clone()
+            })?;
+        }
         if p.row_id == row_id {
             mine = Some(record);
         }
     }
     Ok(mine.or(store.load_run(&day_id(row_id))?))
+}
+
+/// A fund's books on an account: its systems', its cash, and any system's that left it (still holding money).
+fn fund_books(conn: &Connection, fund_id: &str, exchange_id: &str, members: &[String]) -> Result<BTreeMap<String, Holdings>, String> {
+    use crate::execution::fund::{slice_owner, CASH};
+    let prefix = slice_owner(fund_id, "");
+    let mut stmt = conn
+        .prepare("SELECT owner, asset, qty FROM execution_holdings WHERE exchange_id = ?1 AND owner LIKE ?2 || '%'")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![exchange_id, prefix], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, f64>(2)?)))
+        .map_err(|e| e.to_string())?;
+    let mut out: BTreeMap<String, Holdings> = members.iter().map(String::as_str).chain([CASH]).map(|m| (m.to_string(), Holdings::new())).collect();
+    for row in rows {
+        let (owner_id, asset, qty) = row.map_err(|e| e.to_string())?;
+        let member = owner_id.trim_start_matches(&prefix).to_string();
+        // `fund:<id>:<member>` only: another fund whose id starts like this one's has a different prefix up to the colon.
+        if !member.is_empty() && !member.contains(':') && qty.abs() > 1e-12 {
+            out.entry(member).or_default().insert(asset, qty);
+        }
+    }
+    Ok(out)
+}
+
+/// Systems trading alone on an account: what they have not started with yet (a fixed capital and empty books),
+/// and whether one trades a share of the balance or the whole account (then nobody can tell new money apart).
+fn solo_reserved(conn: &Connection, exchange_id: &str) -> Result<(f64, bool), String> {
+    let mut reserved = 0.0;
+    let mut unknown = false;
+    for r in active_rows(conn)? {
+        if r.system_id.starts_with(FUND_PREFIX) || r.settings.exchange_id.as_deref() != Some(exchange_id) || r.settings.mode != ExecMode::Live {
+            continue;
+        }
+        match r.settings.capital.kind.as_str() {
+            "fixed" => {
+                let started: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM execution_holdings WHERE owner = ?1 AND exchange_id = ?2)",
+                        params![owner(&r.system_id), exchange_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                if !started {
+                    reserved += r.settings.capital.value;
+                }
+            }
+            _ => unknown = true,
+        }
+    }
+    Ok((reserved, unknown))
+}
+
+/// The limits a batch trades with: the strictest order and turnover caps of its funds' rows, the highest paper
+/// fee and slippage. Deterministic, whichever fund's run time started the batch.
+fn batch_limits<'a>(first: &ManualSettings, rows: impl Iterator<Item = &'a ManualSettings>) -> ManualSettings {
+    let mut out = first.clone();
+    for s in rows {
+        let min = |a: Option<f64>, b: Option<f64>| match (a, b) {
+            (Some(x), Some(y)) => Some(x.min(y)),
+            (x, y) => x.or(y),
+        };
+        out.max_order_value = min(out.max_order_value, s.max_order_value);
+        out.daily_turnover_cap = min(out.daily_turnover_cap, s.daily_turnover_cap);
+        out.paper_fee_pct = out.paper_fee_pct.max(s.paper_fee_pct);
+        out.paper_slippage_pct = out.paper_slippage_pct.max(s.paper_slippage_pct);
+    }
+    out
 }
 
 /// A row's name for messages: the system's, or the fund's.
@@ -1711,6 +1802,19 @@ pub(crate) fn manual_execution_save(
                     return Err("A fund trades on spot.".into());
                 }
                 let fund = qs_mod_systems::signals::fund(&app, fund_id)?;
+                if let Some(id) = settings.exchange_id.as_deref() {
+                    let whole: Vec<String> = active_rows(&db)?
+                        .into_iter()
+                        .filter(|r| !r.system_id.starts_with(FUND_PREFIX) && r.settings.exchange_id.as_deref() == Some(id) && r.settings.capital.kind != "fixed")
+                        .map(|r| r.system_id)
+                        .collect();
+                    if !whole.is_empty() {
+                        return Err(format!(
+                            "{} trade(s) a share of this account's balance or the whole account: a fund cannot share it. Use another (sub-)account, or a fixed capital there.",
+                            whole.join(", ")
+                        ));
+                    }
+                }
                 let alone = members_trading_alone(&db, &fund_members(&app, &fund))?;
                 if !alone.is_empty() {
                     return Err(format!(
@@ -1720,6 +1824,16 @@ pub(crate) fn manual_execution_save(
                 }
             }
             None => {
+                if settings.capital.kind != "fixed" {
+                    if let Some(id) = settings.exchange_id.as_deref() {
+                        let funds_here = active_rows(&db)?
+                            .into_iter()
+                            .any(|r| r.system_id.starts_with(FUND_PREFIX) && r.settings.exchange_id.as_deref() == Some(id));
+                        if funds_here {
+                            return Err("A fund trades on this account: a share of the balance or the whole account would count the fund's money too. Use a fixed capital, or another (sub-)account.".into());
+                        }
+                    }
+                }
                 let funds = active_funds_holding(&app, &db, &system_id)?;
                 if !funds.is_empty() {
                     return Err(format!(
@@ -1938,6 +2052,18 @@ pub(crate) async fn manual_execution_coverage(system_id: String, exchange_id: St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_batch_trades_with_the_strictest_limits_of_its_funds() {
+        let a = ManualSettings { max_order_value: Some(500.0), daily_turnover_cap: None, paper_fee_pct: 0.1, ..ManualSettings::default() };
+        let b = ManualSettings { max_order_value: Some(300.0), daily_turnover_cap: Some(2_000.0), paper_slippage_pct: 0.2, ..ManualSettings::default() };
+        let c = ManualSettings { max_order_value: None, paper_fee_pct: 0.15, ..ManualSettings::default() };
+        let out = batch_limits(&a, [&a, &b, &c].into_iter());
+        assert_eq!((out.max_order_value, out.daily_turnover_cap), (Some(300.0), Some(2_000.0)));
+        assert_eq!((out.paper_fee_pct, out.paper_slippage_pct), (0.15, 0.2));
+        // The same whichever fund started the batch.
+        assert_eq!(batch_limits(&c, [&c, &b, &a].into_iter()).max_order_value, Some(300.0));
+    }
 
     #[test]
     fn a_fund_rebalances_on_the_first_close_of_a_new_period() {
