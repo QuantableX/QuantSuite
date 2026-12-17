@@ -434,8 +434,12 @@ class OhlcvFetcher:
             missing = set()
         if missing and not self._skip_fetch(key, missing, settled_days, end):
             errors, open_candles = self._fetch_errors, self._open_candles
-            # Only days after the newest saved one missing (a new day since the last run): a top-up.
-            tail = missing if settled_days and min(missing) > max(settled_days) else None
+            # Only days after the newest saved one missing (a new day since the last run): a top-up. Days before
+            # the coin's first candle on any exchange (``_skip_fetch``'s floor) never come, so they do not count:
+            # BTC, ETH, XRP, BNB, DOGE and SOL kept such days un-noted and walked the chain on every new day.
+            floor = self._history_floor(key)
+            newer = {d for d in missing if floor is None or d >= floor}
+            tail = newer if settled_days and newer and min(newer) > max(settled_days) else None
             self._populate(ref, start, end, tail=tail)
             cached_rows = self.cache.get_ohlcv_range(key, start, end)
             if self._fetch_errors == errors and not self._markets_failed and not self._id_resolver.failed:
@@ -628,14 +632,18 @@ class OhlcvFetcher:
             return False
         if max(cached_days) < min(end, dt.date.today()) - dt.timedelta(days=2):
             return False
-        raw = self.cache.get_meta(_HISTORY_FLOOR_KEY.format(key=key))
-        if not raw:
-            return False
-        try:
-            floor = dt.date.fromisoformat(raw)
-        except ValueError:
+        floor = self._history_floor(key)
+        if floor is None:
             return False
         return all(d < floor for d in missing)
+
+    def _history_floor(self, key: str) -> dt.date | None:
+        """The earliest day an exchange reported candles for the coin (``_note_history_floor``), if noted."""
+        raw = self.cache.get_meta(_HISTORY_FLOOR_KEY.format(key=key))
+        try:
+            return dt.date.fromisoformat(raw) if raw else None
+        except ValueError:
+            return None
 
     def _graced_close(self, tf: str) -> dt.datetime:
         """Open (naive UTC) of the newest ``tf`` candle that has been closed for at least ``_ASKED_GRACE``."""

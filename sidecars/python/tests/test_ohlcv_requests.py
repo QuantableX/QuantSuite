@@ -175,6 +175,26 @@ class TopUpTests(unittest.TestCase):
         self.get(fetcher, dt.date(2021, 1, 1), dt.date(2022, 2, 28), NOW + dt.timedelta(hours=1))
         self.assertEqual(okx.fetch_ohlcv.call_count, 1)
 
+    def test_days_before_the_coins_first_candle_do_not_turn_a_new_day_into_a_chain_walk(self):
+        # BTC, ETH, XRP, BNB, DOGE, SOL on the app's cache: their days before the listing were never noted absent
+        # (a request of every load failed somewhere), so each new day walked all five exchanges.
+        days = pd.date_range("2021-03-01", "2022-03-31")
+        okx, kucoin = venue(days, close=5.0), venue(days, close=7.0)
+        fetcher = self.fetcher({"okx": okx, "kucoin": kucoin})
+        self.get(fetcher, dt.date(2021, 1, 1), dt.date(2022, 2, 27), NOW - dt.timedelta(days=1))
+        self.assertEqual(self.cache.get_meta("ohlcv_first_v2:sym:AAA"), "2021-03-01")
+        with self.cache._conn() as con:
+            con.execute("DELETE FROM meta WHERE key LIKE 'ohlcv_absent_v1:%'")
+        self.assertIsNone(self.cache.get_meta("ohlcv_absent_v1:sym:AAA"))
+        okx.fetch_ohlcv.reset_mock()
+        kucoin.fetch_ohlcv.reset_mock()
+        frame = self.get(fetcher, dt.date(2021, 1, 1), dt.date(2022, 2, 28), NOW)
+        self.assertEqual(frame.index[-1], pd.Timestamp("2022-02-28"))
+        self.assertEqual(okx.fetch_ohlcv.call_count, 1)
+        kucoin.fetch_ohlcv.assert_not_called()
+        # The days before the listing are noted now (the top-up had no failed request).
+        self.assertIsNotNone(self.cache.get_meta("ohlcv_absent_v1:sym:AAA"))
+
     def test_when_the_own_exchange_stopped_the_chain_fills_the_new_days_as_before(self):
         okx = venue(pd.date_range("2021-03-01", "2022-02-27"), close=5.0)    # delisted on okx after 02-27
         kucoin = venue(pd.date_range("2021-03-01", "2022-03-31"), close=7.0)
