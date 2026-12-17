@@ -741,7 +741,7 @@ def _saved_or_computed(method: str, params: dict[str, Any], compute, progress_ca
     if saved is not None:
         payload, computed_at = saved
         if isinstance(payload.get("notes"), list):
-            payload["notes"].append(f"Saved result of an identical run ({computed_at.replace('T', ' ')} UTC): same "
+            payload["notes"].append(f"Saved result of an identical run ({computed_at[:16].replace('T', ' ')} UTC): same "
                                     "settings, code and data, so nothing was computed again.")
         label, value = "Saved result of an identical run", 1.0
         if progress_callback is not None:
