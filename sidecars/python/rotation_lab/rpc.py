@@ -20,7 +20,8 @@ Methods
 ``live``           → today's (or as-of) top-N universe + NxN score matrix + best asset
 ``backtest``       → equity curve, buy-and-hold, BTC EMA benchmarks, metrics, forced rotations
 ``universe``       → historical top-N for a single date
-``fund``           → a fund over its members' equity: every split method, rebalances, correlation, robustness
+``fund``           → a fund over its members' equity: every split method, rebalances, correlation, robustness (or over its
+                     sub-funds, each over its own systems)
 ``cache_stats``    → row counts + db size
 ``clear_cache``    → wipe rankings / ohlcv / all
 ``ranking_archive_status`` / ``_build`` / ``_cancel``
@@ -865,12 +866,8 @@ def _fund_run_dict(run: funds.FundRun, method: str, amount: float) -> dict[str, 
     }
 
 
-def _method_fund(params: dict[str, Any], *, progress_callback=None) -> dict[str, Any]:
-    """A fund over its members' own equity. ``live`` runs them through today and holds money from ``liveStartDate``."""
-    members = params.get("members") or []
-    if not members:
-        raise ValueError("This fund has no systems left. Add a system in its settings.")
-    rule_raw = params.get("rule") or {}
+def _fund_money(params: dict[str, Any]) -> tuple[float, float, bool, dt.date, tuple[dt.date, dt.date] | None]:
+    """A fund run's amount, monthly deposit, mode, today and backtest window, checked."""
     amount = float(params.get("amount") or 0)
     if amount <= 0:
         raise ValueError("A fund needs an amount above 0.")
@@ -885,7 +882,12 @@ def _method_fund(params: dict[str, Any], *, progress_callback=None) -> dict[str,
         window = (dt.date.fromisoformat(str(params["startDate"])), dt.date.fromisoformat(str(params.get("endDate") or today.isoformat())))
         if window[1] <= window[0]:
             raise ValueError("The backtest end must be after its start.")
-    step = 0.9 / len(members)
+    return amount, monthly, live, today, window
+
+
+def _fund_progress(progress_callback, count: int):
+    """Progress per member run: member ``index`` of ``count`` fills its share of the bar."""
+    step = 0.9 / count
 
     def progress(index: int):
         def report(label: str, value: float | None) -> None:
@@ -896,29 +898,26 @@ def _method_fund(params: dict[str, Any], *, progress_callback=None) -> dict[str,
             else:
                 _notify("progress", payload)
         return report
+    return progress
 
-    curves: dict[str, pd.Series] = {}
-    holdings: dict[str, pd.Series] = {}
-    names: dict[str, str] = {}
-    fees: list[float] = []
-    for i, member in enumerate(members):
-        member_id, name = str(member["id"]), str(member.get("name") or member["id"])
-        raw = dict(member.get("config") or {})
-        if live:
-            raw["endDate"] = today.isoformat()
-        elif window:
-            # A year before the start feeds every method's lookback; the fund holds money from the start on.
-            raw["startDate"] = (window[0] - dt.timedelta(days=max(funds.LOOKBACKS))).isoformat()
-            raw["endDate"] = window[1].isoformat()
-        names[member_id] = name
-        curves[member_id], holdings[member_id] = _member_curve(raw, name, progress(i))
-        cfg = _build_config(raw)
-        fees.append(float(cfg.fee_rate) + float(cfg.slippage_rate))
-    frame, limited_by = funds.aligned_curves(curves)
-    if frame.empty or len(frame) < 2:
-        raise ValueError("The members have no days in common.")
-    fee_rate = sum(fees) / len(fees)
-    chosen = str(rule_raw.get("method", "equal"))
+
+def _fund_member(member: dict[str, Any], live: bool, today: dt.date, window, progress) -> tuple[pd.Series, pd.Series, float]:
+    """A member's equity and holdings for a fund run (``_member_curve``), and its cost per moved dollar."""
+    name = str(member.get("name") or member["id"])
+    raw = dict(member.get("config") or {})
+    if live:
+        raw["endDate"] = today.isoformat()
+    elif window:
+        # A year before the start feeds every method's lookback; the fund holds money from the start on.
+        raw["startDate"] = (window[0] - dt.timedelta(days=max(funds.LOOKBACKS))).isoformat()
+        raw["endDate"] = window[1].isoformat()
+    curve, holdings = _member_curve(raw, name, progress)
+    cfg = _build_config(raw)
+    return curve, holdings, float(cfg.fee_rate) + float(cfg.slippage_rate)
+
+
+def _fund_start(frame: pd.DataFrame, live: bool, params: dict[str, Any], today: dt.date, window):
+    """The fund's first day with money, and the members' first common day when that is later than the window's."""
     start = None
     late_start = None
     if live:
@@ -931,9 +930,79 @@ def _method_fund(params: dict[str, Any], *, progress_callback=None) -> dict[str,
             raise ValueError("The systems have no days in common inside the backtest window.")
         if start < frame.index[0]:
             late_start, start = frame.index[0].date(), frame.index[0]
+    return start, late_start
 
-    # The chosen method first, Equal always beside it, the rest for comparison.
-    methods = [chosen] + [m for m in funds.METHODS if m != chosen and (m != "fixed" or rule_raw.get("fixedPct"))]
+
+def _fund_money_curve(main, plain, amount: float) -> list[dict[str, Any]]:
+    """The chosen method's money per close: with deposits, put in, and the same fund without any deposit."""
+    return [
+        {"time": _chart_time(day, False), "value": amount * float(v), "putIn": amount * float(p), "without": amount * float(w)}
+        for day, v, p, w in zip(main.value.index, main.value.to_numpy(), main.put_in.to_numpy(), plain.value.to_numpy())
+    ]
+
+
+def _fund_positions(main, holdings: dict[str, pd.Series], names: dict[str, str], amount: float):
+    """The fund's coins at its last close and their history. ``names`` per member (a sub-fund's slice: its system)."""
+    last_close = main.member_values.index[-1]
+    now = funds.positions_on(main, holdings, last_close)
+    now_total = sum(v for v, _ in now.values())
+    positions = [
+        {"symbol": symbol, "value": amount * v, "share": v / now_total if now_total > 0 else 0.0,
+         "heldBy": list(dict.fromkeys(names[m] for m in members_of))}
+        for symbol, (v, members_of) in sorted(now.items(), key=lambda item: -item[1][0])
+    ]
+    history = [
+        {"from": row["from"].date().isoformat(), "to": row["to"].date().isoformat(), "shares": row["shares"]}
+        for row in funds.positions_history(main, holdings)
+    ]
+    return positions, history
+
+
+def _fund_monte_carlo(equity: pd.Series, notes: list[str]) -> dict[str, Any] | None:
+    try:
+        from smithery.system_gauntlet import bootstrap
+        trial = bootstrap(equity, 300, 20261106)
+        return {k: trial.get(k) for k in ("cagr_p5", "cagr_p50", "dd_p50", "dd_p95", "loss_1y", "loss_3y", "failed")}
+    except Exception as exc:  # noqa: BLE001 — the result stands without it, and says so
+        notes.append(f"Monte Carlo could not run: {exc}")
+        return None
+
+
+def _fund_methods(rule_raw: dict[str, Any]) -> list[str]:
+    """The chosen method first, Equal always beside it, the rest for comparison."""
+    chosen = str(rule_raw.get("method", "equal"))
+    return [chosen] + [m for m in funds.METHODS if m != chosen and (m != "fixed" or rule_raw.get("fixedPct"))]
+
+
+def _method_fund(params: dict[str, Any], *, progress_callback=None) -> dict[str, Any]:
+    """A fund over its members' own equity. ``live`` runs them through today and holds money from ``liveStartDate``.
+    A fund of sub-funds (``subFunds`` given) runs in ``_fund_of_funds``."""
+    if params.get("subFunds") is not None:
+        return _fund_of_funds(params, progress_callback=progress_callback)
+    members = params.get("members") or []
+    if not members:
+        raise ValueError("This fund has no systems left. Add a system in its settings.")
+    rule_raw = params.get("rule") or {}
+    amount, monthly, live, today, window = _fund_money(params)
+    progress = _fund_progress(progress_callback, len(members))
+
+    curves: dict[str, pd.Series] = {}
+    holdings: dict[str, pd.Series] = {}
+    names: dict[str, str] = {}
+    fees: list[float] = []
+    for i, member in enumerate(members):
+        member_id = str(member["id"])
+        names[member_id] = str(member.get("name") or member["id"])
+        curves[member_id], holdings[member_id], fee = _fund_member(member, live, today, window, progress(i))
+        fees.append(fee)
+    frame, limited_by = funds.aligned_curves(curves)
+    if frame.empty or len(frame) < 2:
+        raise ValueError("The members have no days in common.")
+    fee_rate = sum(fees) / len(fees)
+    chosen = str(rule_raw.get("method", "equal"))
+    start, late_start = _fund_start(frame, live, params, today, window)
+
+    methods = _fund_methods(rule_raw)
     deposit = monthly / amount
     runs = {m: funds.run_fund(frame, _fund_rule(rule_raw, fee_rate, m), start, deposit) for m in methods}
     main = runs[chosen]
@@ -942,22 +1011,8 @@ def _method_fund(params: dict[str, Any], *, progress_callback=None) -> dict[str,
     put_in = amount * float(main.put_in.iloc[-1]) if len(main.put_in) else amount
     # The same fund without any deposit, for the money chart's comparison.
     plain = funds.run_fund(frame, _fund_rule(rule_raw, fee_rate, chosen), start) if deposit else main
-    money_curve = [
-        {"time": _chart_time(day, False), "value": amount * float(v), "putIn": amount * float(p), "without": amount * float(w)}
-        for day, v, p, w in zip(main.value.index, main.value.to_numpy(), main.put_in.to_numpy(), plain.value.to_numpy())
-    ]
-    last_close = main.member_values.index[-1]
-    now = funds.positions_on(main, holdings, last_close)
-    now_total = sum(v for v, _ in now.values())
-    positions = [
-        {"symbol": symbol, "value": amount * v, "share": v / now_total if now_total > 0 else 0.0,
-         "heldBy": [names[m] for m in members_of]}
-        for symbol, (v, members_of) in sorted(now.items(), key=lambda item: -item[1][0])
-    ]
-    history = [
-        {"from": row["from"].date().isoformat(), "to": row["to"].date().isoformat(), "shares": row["shares"]}
-        for row in funds.positions_history(main, holdings)
-    ]
+    money_curve = _fund_money_curve(main, plain, amount)
+    positions, history = _fund_positions(main, holdings, names, amount)
     held = {k: value * main.final_weights.get(k, 0.0) for k in frame.columns}
     target = funds.split_dollars(main.target_weights, value)
     last_day = frame.index[-1].date()
@@ -975,14 +1030,8 @@ def _method_fund(params: dict[str, Any], *, progress_callback=None) -> dict[str,
     if removed:
         notes.append(f"{removed} deleted {'system is' if removed == 1 else 'systems are'} no longer part of this fund.")
 
-    monte_carlo = None
-    try:
-        from smithery.system_gauntlet import bootstrap
-        # Over the whole history: a Live page may hold money for a few days only.
-        trial = bootstrap(funds.run_fund(frame, rule).equity, 300, 20261106)
-        monte_carlo = {k: trial.get(k) for k in ("cagr_p5", "cagr_p50", "dd_p50", "dd_p95", "loss_1y", "loss_3y", "failed")}
-    except Exception as exc:  # noqa: BLE001 — the result stands without it, and says so
-        notes.append(f"Monte Carlo could not run: {exc}")
+    # Over the whole history: a Live page may hold money for a few days only.
+    monte_carlo = _fund_monte_carlo(funds.run_fund(frame, rule).equity, notes)
 
     corr = funds.correlation(frame)
     strategies = [_fund_run_dict(runs[m], m, amount) for m in methods]
@@ -1027,6 +1076,165 @@ def _method_fund(params: dict[str, Any], *, progress_callback=None) -> dict[str,
             "correlation": {"ids": list(corr.columns), "names": [names[k] for k in corr.columns],
                             "matrix": [[_finite(float(v)) for v in row] for row in corr.to_numpy()]},
             "robustness": {**funds.robustness(frame, rule), "monteCarlo": monte_carlo},
+        },
+    }
+
+
+def _fund_of_funds(params: dict[str, Any], *, progress_callback=None) -> dict[str, Any]:
+    """A fund of sub-funds (card dbad98d5): every sub-fund's systems by their own settings, each sub-fund's rule
+    between its systems, the fund's rule between the sub-funds (``funds.run_nested``). The methods compared are the
+    fund's own; each sub-fund by itself is a column beside them."""
+    subs_raw = [s for s in params.get("subFunds") or []]
+    if not subs_raw:
+        raise ValueError("This fund has no sub-funds left. Add one in its settings.")
+    for sub in subs_raw:
+        if not sub.get("members"):
+            raise ValueError(f"The sub-fund {sub.get('name') or sub.get('id')} has no systems left. Add a system in its settings.")
+    rule_raw = params.get("rule") or {}
+    amount, monthly, live, today, window = _fund_money(params)
+    jobs = [(sub, member) for sub in subs_raw for member in sub["members"]]
+    progress = _fund_progress(progress_callback, len(jobs))
+
+    ids = [str(sub["id"]) for sub in subs_raw]
+    sub_names = {str(sub["id"]): str(sub.get("name") or sub["id"]) for sub in subs_raw}
+    curves: dict[str, pd.Series] = {}
+    holdings: dict[str, pd.Series] = {}
+    names: dict[str, str] = {}
+    fees: dict[str, list[float]] = {sid: [] for sid in ids}
+    for i, (sub, member) in enumerate(jobs):
+        sid = str(sub["id"])
+        key = funds.member_key(sid, str(member["id"]))
+        names[key] = str(member.get("name") or member["id"])
+        # The same system in two sub-funds runs once: the member curves are kept by their exact settings.
+        curves[key], holdings[key], fee = _fund_member(member, live, today, window, progress(i))
+        fees[sid].append(fee)
+    frame, limited_by = funds.aligned_curves(curves)
+    if frame.empty or len(frame) < 2:
+        raise ValueError("The systems have no days in common.")
+    subs = []
+    for sub in subs_raw:
+        sid = str(sub["id"])
+        own = frame[[funds.member_key(sid, str(m["id"])) for m in sub["members"]]].copy()
+        own.columns = [str(m["id"]) for m in sub["members"]]
+        subs.append(funds.SubFund(sid, own, _fund_rule(sub.get("rule") or {}, sum(fees[sid]) / len(fees[sid]))))
+    tree = funds.fund_tree(subs)
+    every_fee = [fee for sid in ids for fee in fees[sid]]
+    fee_rate = sum(every_fee) / len(every_fee)
+    chosen = str(rule_raw.get("method", "equal"))
+    start, late_start = _fund_start(tree.alone, live, params, today, window)
+
+    methods = _fund_methods(rule_raw)
+    deposit = monthly / amount
+    runs = {m: funds.run_nested(tree, _fund_rule(rule_raw, fee_rate, m), start, deposit) for m in methods}
+    main = runs[chosen]
+    rule = _fund_rule(rule_raw, fee_rate)
+    value = amount * float(main.value.iloc[-1]) if len(main.value) else amount
+    put_in = amount * float(main.put_in.iloc[-1]) if len(main.put_in) else amount
+    plain = funds.run_nested(tree, _fund_rule(rule_raw, fee_rate, chosen), start) if deposit else main
+    money_curve = _fund_money_curve(main, plain, amount)
+    positions, history = _fund_positions(main, holdings, names, amount)
+    last = main.sub_values.iloc[-1]
+    held = {sid: amount * float(last[sid]) for sid in ids}
+    target = funds.split_dollars(main.target_weights, value)
+    last_day = tree.alone.index[-1].date()
+    upcoming = funds.next_rebalance(last_day, rule.rebalance)
+
+    # Each sub-fund by itself over the fund's window: the column and line beside the fund's methods.
+    alone: dict[str, pd.Series] = {}
+    for sub in subs:
+        label = sub_names[sub.id]
+        while label in alone:
+            label += " (2)"
+        alone[label] = funds.run_fund(sub.curves, sub.rule, start).equity
+
+    notes = [
+        "Systems use today's parameters, so their own optimization is inside these curves, and weighting cannot remove it.",
+        "The fund's method judges each sub-fund by its own performance: the sub-fund by itself, without deposits, "
+        "shown as its own column.",
+    ]
+    if limited_by:
+        sid, _ = limited_by.split("/", 1)
+        notes.append(f"{names[limited_by]} (in {sub_names[sid]}) starts last and limits the common window.")
+    if late_start:
+        notes.append(f"The systems have days in common from {late_start.isoformat()} only: the fund starts there, "
+                     "with an Equal split until a full lookback exists.")
+    for sub in subs_raw:
+        removed = len(sub.get("removed") or [])
+        if removed:
+            notes.append(f"{removed} deleted {'system is' if removed == 1 else 'systems are'} no longer part of {sub_names[str(sub['id'])]}.")
+    gone = len(params.get("removed") or [])
+    if gone:
+        notes.append(f"{gone} deleted {'sub-fund is' if gone == 1 else 'sub-funds are'} no longer part of this fund.")
+
+    monte_carlo = _fund_monte_carlo(funds.run_nested(tree, rule).equity, notes)
+    corr = funds.correlation(tree.alone)
+    strategies = [_fund_run_dict(runs[m], m, amount) for m in methods]
+    sub_rows = []
+    for i, sub in enumerate(subs_raw):
+        sid = ids[i]
+        own_rule = subs[i].rule
+        own_target = funds.split_dollars(main.sub_targets[sid], target.get(sid, 0))
+        own_next = funds.next_rebalance(last_day, own_rule.rebalance)
+        sub_rows.append({
+            "id": sid,
+            "name": sub_names[sid],
+            "method": own_rule.method,
+            "rebalance": own_rule.rebalance,
+            "nextRebalance": own_next.isoformat() if own_next else None,
+            "heldDollars": held[sid],
+            "targetDollars": target.get(sid, 0),
+            "targetShare": main.target_weights.get(sid, 0.0),
+            "members": [
+                {"id": str(m["id"]), "key": funds.member_key(sid, str(m["id"])), "name": names[funds.member_key(sid, str(m["id"]))],
+                 "heldDollars": held[sid] * main.sub_final[sid].get(str(m["id"]), 0.0),
+                 "targetDollars": own_target.get(str(m["id"]), 0),
+                 "targetShare": main.sub_targets[sid].get(str(m["id"]), 0.0)}
+                for m in sub["members"]
+            ],
+        })
+    return {
+        **strategies[0],
+        "strategies": strategies,
+        "skippedStrategies": [],
+        "buyAndHold": {},
+        "benchmarks": {label: _series_to_points(curve) for label, curve in alone.items()},
+        "metricsBuyAndHold": {},
+        "metricsBenchmarks": {label: _metrics_to_dict(compute_metrics(curve)) for label, curve in alone.items()},
+        "metricLabels": list(METRIC_LABELS),
+        "notes": notes,
+        "coins": [],
+        "fund": {
+            "method": chosen,
+            "windowStart": main.equity.index[0].date().isoformat(),
+            "windowEnd": last_day.isoformat(),
+            "limitedBy": names.get(limited_by) if limited_by else None,
+            "live": live,
+            "startDate": (start or tree.alone.index[0]).date().isoformat(),
+            "amount": amount,
+            "monthlyDeposit": monthly,
+            "putIn": put_in,
+            "moneyCurve": money_curve,
+            "positions": positions,
+            "positionsHistory": history,
+            "value": value,
+            "cash": amount * float(main.cash.iloc[-1]),
+            "cost": amount * main.cost,
+            "nextRebalance": upcoming.isoformat() if upcoming else None,
+            "members": [
+                {"id": sid, "name": sub_names[sid], "heldDollars": held[sid], "targetDollars": target.get(sid, 0),
+                 "targetShare": main.target_weights.get(sid, 0.0)}
+                for sid in ids
+            ],
+            "subFunds": sub_rows,
+            "rebalances": [
+                {"date": r.day.date().isoformat(), "cash": amount * r.cash, "cost": amount * r.cost,
+                 "values": {k: amount * v for k, v in r.values.items()},
+                 "scope": [sub_names[s] for s in r.scope]}
+                for r in reversed(main.rebalances)
+            ],
+            "correlation": {"ids": list(corr.columns), "names": [sub_names[k] for k in corr.columns],
+                            "matrix": [[_finite(float(v)) for v in row] for row in corr.to_numpy()]},
+            "robustness": {**funds.robustness(tree.alone, rule, funds.nested_runner(tree)), "monteCarlo": monte_carlo},
         },
     }
 

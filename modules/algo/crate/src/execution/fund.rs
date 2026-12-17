@@ -18,6 +18,14 @@
 //! The fund backtests stay as they are (every system pays its own fills):
 //! live is at most as expensive. Pure apart from the engine call, so it is
 //! tested with the mock venue.
+//!
+//! A fund of sub-funds (card dbad98d5) trades the same way: its slices are
+//! `<sub-fund>/<system>` (the same system in two sub-funds keeps two books),
+//! each sub-fund's own cash is `<sub-fund>/cash`, the fund's own is `cash`.
+//! Its split day moves money between the sub-funds and keeps each one's mix
+//! (unless that sub-fund rebalances the same day); a sub-fund's own split day
+//! moves money between its systems only. Money that arrives (the first run, a
+//! deposit) goes by the fund's split, then by each sub-fund's.
 
 use std::collections::BTreeMap;
 
@@ -36,6 +44,26 @@ pub const MIN_MOVE: f64 = 1.0;
 
 pub fn slice_owner(fund_id: &str, member: &str) -> String {
     format!("fund:{fund_id}:{member}")
+}
+
+/// A system's slice inside a sub-fund: its book key in the fund of sub-funds.
+pub fn slice_key(sub_fund: &str, system: &str) -> String {
+    format!("{sub_fund}/{system}")
+}
+
+/// The book of a sub-fund's own cash (its split under 100 %).
+pub fn group_cash(sub_fund: &str) -> String {
+    slice_key(sub_fund, CASH)
+}
+
+/// A book of cash that never trades: the fund's own, or a sub-fund's.
+pub fn is_cash_book(key: &str) -> bool {
+    key == CASH || key.rsplit_once('/').is_some_and(|(_, k)| k == CASH)
+}
+
+/// The sub-fund a book belongs to (`<sub-fund>/<system>`), none for a fund of systems' books.
+pub fn group_of(key: &str) -> Option<&str> {
+    key.split_once('/').map(|(g, _)| g)
 }
 
 /// The pool of one batch: an account, a run time and a mode. Paper and live, or two run times, never share one.
@@ -139,16 +167,155 @@ pub struct FundInput {
     pub capital: f64,
     /// This fund's part of the new money found on the account.
     pub deposit: f64,
+    /// A fund of sub-funds: its sub-funds (then `split` is the fund's split between them, by sub-fund id). Empty
+    /// for a fund of systems.
+    pub groups: Vec<GroupInput>,
 }
 
-/// Whether the fund's systems changed since its books were made: a member without money (it joined) or money in
-/// the book of a system that is no longer a member (it left). That day is a split day, so the money moves.
-pub fn membership_changed(books: &BTreeMap<String, Holdings>, members: &[String], prices: &BTreeMap<String, f64>, quote: &str) -> bool {
+/// One sub-fund of a fund of sub-funds in a batch.
+#[derive(Debug, Clone)]
+pub struct GroupInput {
+    /// The sub-fund's id: its books are `<id>/<system>` and `<id>/cash`.
+    pub id: String,
+    pub label: String,
+    /// Book key → share of the sub-fund its method gives it today (the rest is the sub-fund's cash). Given whenever
+    /// the fund's `split` is.
+    pub split: Option<BTreeMap<String, f64>>,
+    /// The sub-fund's own rebalance day, or its systems changed: its money moves between its systems.
+    pub split_day: bool,
+}
+
+/// What changed in a fund's systems since the last day it traded, so that money moves.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Changes {
+    /// The whole fund splits again: a system joined or left a fund of systems, a sub-fund joined or left a fund of
+    /// sub-funds (or books sit outside every sub-fund).
+    pub fund: bool,
+    /// Sub-funds whose systems changed: each splits its own money again.
+    pub groups: Vec<String>,
+}
+
+/// What changed since the fund's last day. `members`: today's slices; `groups`: today's sub-funds (none for a fund
+/// of systems); `before`: the slices of the last day the fund traded, as its record names them. Without them (a
+/// record from before they were kept) a slice without money counts as one that joined. A system that left still
+/// has money in its book. Nothing booked yet is the first run, not a change.
+///
+/// A slice the method gave nothing to has no money and is not new: it does not split the fund again every day.
+pub fn changes(
+    books: &BTreeMap<String, Holdings>,
+    members: &[String],
+    groups: &[String],
+    before: Option<&[String]>,
+    prices: &BTreeMap<String, f64>,
+    quote: &str,
+) -> Changes {
     let value = |m: &str| books.get(m).map(|h| book_value(h, prices, quote, &mut Vec::new())).unwrap_or(0.0);
-    let started = books.values().any(|h| !h.is_empty());
-    let joined = members.iter().any(|m| value(m) < MIN_MOVE);
-    let left = books.keys().filter(|m| m.as_str() != CASH && !members.contains(m)).any(|m| value(m) >= MIN_MOVE);
-    started && (joined || left)
+    if !books.values().any(|h| !h.is_empty()) {
+        return Changes::default();
+    }
+    let joined: Vec<&String> = match before {
+        Some(then) => members.iter().filter(|m| !then.contains(m)).collect(),
+        None => members.iter().filter(|m| value(m) < MIN_MOVE).collect(),
+    };
+    let left: Vec<&String> = books.keys().filter(|m| !is_cash_book(m) && !members.contains(m) && value(m) >= MIN_MOVE).collect();
+    if groups.is_empty() {
+        return Changes { fund: !joined.is_empty() || !left.is_empty(), groups: Vec::new() };
+    }
+    // A sub-fund none of whose slices was there before (or, without a record, with no money at all) joined the fund.
+    let new_group = |g: &str| match before {
+        Some(then) => !then.iter().any(|m| group_of(m) == Some(g)),
+        None => books.iter().filter(|(k, _)| group_of(k) == Some(g)).all(|(k, _)| value(k) < MIN_MOVE),
+    };
+    // A sub-fund that left (its systems and its cash), or the fund's systems from before it held sub-funds: money
+    // in books outside every sub-fund.
+    let current = |k: &str| group_of(k).is_some_and(|g| groups.iter().any(|x| x == g));
+    let mut out = Changes {
+        fund: books.keys().any(|k| k != CASH && !current(k) && value(k) >= MIN_MOVE),
+        groups: Vec::new(),
+    };
+    for m in joined.into_iter().chain(left) {
+        match group_of(m).filter(|g| groups.iter().any(|x| x == g)) {
+            Some(g) if new_group(g) => out.fund = true,
+            Some(g) => {
+                if !out.groups.iter().any(|x| x == g) {
+                    out.groups.push(g.to_string());
+                }
+            }
+            None => out.fund = true,
+        }
+    }
+    out
+}
+
+/// The share of the fund each book gets when money arrives: a fund of systems' split as it is; a fund of
+/// sub-funds' split between its sub-funds times each sub-fund's split, a sub-fund's rest in its own cash. The
+/// fund's rest is its cash (`by_split`).
+pub fn combined_split(input: &FundInput) -> Result<BTreeMap<String, f64>, String> {
+    let outer = input.split.as_ref().ok_or_else(|| format!("{}: the method's split is missing", input.label))?;
+    if input.groups.is_empty() {
+        return Ok(outer.clone());
+    }
+    let mut out = BTreeMap::new();
+    for g in &input.groups {
+        let share = outer.get(&g.id).copied().unwrap_or(0.0).max(0.0);
+        let inner = g.split.as_ref().ok_or_else(|| format!("{}: the split of {} is missing", input.label, g.label))?;
+        let mut used = 0.0;
+        for (key, s) in inner {
+            out.insert(key.clone(), share * s.max(0.0));
+            used += s.max(0.0);
+        }
+        out.insert(group_cash(&g.id), share * (1.0 - used).max(0.0));
+    }
+    Ok(out)
+}
+
+/// A fund of sub-funds' split day, as each book's value afterwards (every book, unchanged ones too), or none when
+/// neither the fund nor a sub-fund splits today. The fund's split day sets each sub-fund to its share of the whole
+/// and keeps its mix, unless the sub-fund splits too (or has no money yet): then its own split. A sub-fund's own
+/// split day moves its money between its systems. Books outside every sub-fund give everything back on the fund's
+/// split day; a system that left a sub-fund, on that sub-fund's.
+fn group_wants(values: &BTreeMap<String, f64>, input: &FundInput) -> Result<Option<BTreeMap<String, f64>>, String> {
+    if !input.split_day && !input.groups.iter().any(|g| g.split_day) {
+        return Ok(None);
+    }
+    let total: f64 = values.values().sum();
+    let outer = if input.split_day {
+        Some(input.split.as_ref().ok_or_else(|| format!("{}: the method's split is missing", input.label))?)
+    } else {
+        None
+    };
+    let mut want = values.clone();
+    let mut parts = 0.0;
+    for g in &input.groups {
+        let keys: Vec<String> = values.keys().filter(|k| group_of(k) == Some(g.id.as_str())).cloned().collect();
+        let have: f64 = keys.iter().map(|k| values[k]).sum();
+        let part = match outer {
+            Some(split) => total * split.get(&g.id).copied().unwrap_or(0.0).max(0.0),
+            None => have,
+        };
+        parts += part;
+        if g.split_day || (outer.is_some() && have < MIN_MOVE) {
+            let split = g.split.as_ref().ok_or_else(|| format!("{}: the split of {} is missing", input.label, g.label))?;
+            let shares = by_split(part, split);
+            for k in &keys {
+                want.insert(k.clone(), shares.get(k).copied().unwrap_or(0.0));
+            }
+            want.insert(group_cash(&g.id), shares[CASH]);
+        } else if outer.is_some() {
+            for k in &keys {
+                want.insert(k.clone(), values[k] * part / have);
+            }
+        }
+    }
+    if outer.is_some() {
+        for (k, v) in want.iter_mut() {
+            if k != CASH && !group_of(k).is_some_and(|g| input.groups.iter().any(|x| x.id == g)) {
+                *v = 0.0;
+            }
+        }
+        want.insert(CASH.into(), (total - parts).max(0.0));
+    }
+    Ok(Some(want))
 }
 
 /// A fund's slices for a batch, from their books (member → book, the fund's cash under `CASH`): the first run's
@@ -160,58 +327,88 @@ pub fn plan_fund(
     quote: &str,
 ) -> Result<(Vec<PlannedSlice>, Vec<String>), String> {
     let mut books = books.clone();
-    for m in input.slices.iter().map(|s| s.member.as_str()).chain([CASH]) {
-        books.entry(m.to_string()).or_default();
+    let cash_books: Vec<String> = [CASH.to_string()].into_iter().chain(input.groups.iter().map(|g| group_cash(&g.id))).collect();
+    for m in input.slices.iter().map(|s| s.member.clone()).chain(cash_books.iter().cloned()) {
+        books.entry(m).or_default();
     }
     let mut notes = Vec::new();
     let first = books.values().all(|h| h.values().all(|x| x.abs() < 1e-12));
-    let split = || input.split.as_ref().ok_or_else(|| format!("{}: the method's split is missing", input.label));
+    let nested = !input.groups.is_empty();
+    let by = if nested { "split by the fund's method, then by each sub-fund's" } else { "split by the method" };
     if first {
-        for (m, amount) in by_split(input.capital, split()?) {
+        for (m, amount) in by_split(input.capital, &combined_split(input)?) {
             if let Some(h) = books.get_mut(&m) {
                 add_to(h, quote, amount);
             }
         }
-        notes.push(format!("first run: {:.2} {quote} split by the method", input.capital));
+        notes.push(format!("first run: {:.2} {quote} {by}", input.capital));
     }
     if input.deposit >= MIN_MOVE {
-        for (m, amount) in by_split(input.deposit, split()?) {
+        for (m, amount) in by_split(input.deposit, &combined_split(input)?) {
             if let Some(h) = books.get_mut(&m) {
                 add_to(h, quote, amount);
             }
         }
-        notes.push(format!("deposit: {:.2} {quote} new money, split by the method", input.deposit));
+        notes.push(format!("deposit: {:.2} {quote} new money, {by}", input.deposit));
     }
     let mut missing = Vec::new();
     let mut values: BTreeMap<String, f64> = books.iter().map(|(m, h)| (m.clone(), book_value(h, prices, quote, &mut missing))).collect();
     if !missing.is_empty() {
         notes.push(format!("no price for {}: counted as 0", missing.join(", ")));
     }
-    if input.split_day && !first {
-        let total: f64 = values.values().sum();
-        let shares = by_split(total, split()?);
+    let wants = if first {
+        None
+    } else if nested {
+        group_wants(&values, input)?
+    } else if input.split_day {
         // Every book, a system that left the fund included (its share is 0).
-        for m in books.keys().cloned().collect::<Vec<_>>() {
-            let want = shares.get(&m).copied().unwrap_or(0.0);
-            let Some(h) = books.get_mut(&m) else { continue };
-            let have = values.get(&m).copied().unwrap_or(0.0);
-            if (want - have).abs() >= MIN_MOVE {
+        let total: f64 = values.values().sum();
+        let shares = combined_split(input).map(|split| by_split(total, &split))?;
+        Some(books.keys().map(|m| (m.clone(), shares.get(m).copied().unwrap_or(0.0))).collect::<BTreeMap<_, _>>())
+    } else {
+        None
+    };
+    if let Some(wants) = wants {
+        let moves: Vec<(String, f64)> = books
+            .keys()
+            .map(|m| {
+                let have = values.get(m).copied().unwrap_or(0.0);
+                (m.clone(), wants.get(m).copied().unwrap_or(have) - have)
+            })
+            .collect();
+        // Moves that are all under MIN_MOVE are rounding: nothing moves. Once one book really moves, every book moves
+        // to its share, the small ones too: skipped small moves do not cancel out (a sub-fund that keeps its mix moves
+        // all its books the same way), and the books must always add up to what the account holds.
+        if moves.iter().any(|(_, d)| d.abs() >= MIN_MOVE) {
+            for (m, d) in moves.into_iter().filter(|(_, d)| d.abs() > 1e-9) {
+                let Some(h) = books.get_mut(&m) else { continue };
                 // Cash moves in the books; the batch sells and buys what that changes.
-                add_to(h, quote, want - have);
-                values.insert(m.clone(), want);
-                notes.push(format!("{m}: {:+.2} {quote} to its share (rebalance)", want - have));
+                add_to(h, quote, d);
+                *values.entry(m.clone()).or_default() += d;
+                if d.abs() >= MIN_MOVE {
+                    notes.push(format!("{m}: {d:+.2} {quote} to its share (rebalance)"));
+                }
             }
         }
     }
+    // A slice's split day: the fund's, or (in a fund of sub-funds) its sub-fund's.
+    let group_day = |m: &str| input.groups.iter().any(|g| g.split_day && group_of(m) == Some(g.id.as_str()));
     let refreshed = first || input.split_day || input.deposit >= MIN_MOVE;
     let mut out = Vec::new();
-    // A system no longer in the fund: on the split day its share is 0, so it sells everything to the others.
-    for (m, book) in books.iter().filter(|(m, _)| m.as_str() != CASH && !input.slices.iter().any(|s| &s.member == *m)) {
+    // A system no longer in the fund (or its sub-fund): on the split day its share is 0, so it sells everything to
+    // the others.
+    for (m, book) in books.iter().filter(|(m, _)| !is_cash_book(m) && !input.slices.iter().any(|s| &s.member == *m)) {
+        let want = if input.split_day || group_day(m) { wanted(book, 0.0, &Target::Flat, prices, quote) } else { book.clone() };
+        out.push(PlannedSlice { owner: slice_owner(&input.fund_id, m), label: format!("{} · {m} (left the fund)", input.label), before: book.clone(), wanted: want });
+    }
+    // A sub-fund that left: its cash goes with it on the fund's split day.
+    for (m, book) in books.iter().filter(|(m, _)| is_cash_book(m) && !cash_books.contains(m)) {
         let want = if input.split_day { wanted(book, 0.0, &Target::Flat, prices, quote) } else { book.clone() };
         out.push(PlannedSlice { owner: slice_owner(&input.fund_id, m), label: format!("{} · {m} (left the fund)", input.label), before: book.clone(), wanted: want });
     }
     for s in &input.slices {
         let book = books[&s.member].clone();
+        let refreshed = refreshed || group_day(&s.member);
         let target = match &s.target {
             Target::Portfolio(p) if refreshed && !p.rebalance => Target::Portfolio(PortfolioTarget { weights: p.weights.clone(), rebalance: true }),
             t => t.clone(),
@@ -224,14 +421,14 @@ pub fn plan_fund(
         };
         out.push(PlannedSlice { owner: slice_owner(&input.fund_id, &s.member), label: format!("{} · {}", input.label, s.label), before: book, wanted: want });
     }
-    let cash = books[CASH].clone();
-    let cash_value = values[CASH];
-    out.push(PlannedSlice {
-        owner: slice_owner(&input.fund_id, CASH),
-        label: format!("{} · cash", input.label),
-        wanted: wanted(&cash, cash_value, &Target::Flat, prices, quote),
-        before: cash,
-    });
+    for key in &cash_books {
+        let cash = books[key].clone();
+        let label = match input.groups.iter().find(|g| group_cash(&g.id) == *key) {
+            Some(g) => format!("{} · {} · cash", input.label, g.label),
+            None => format!("{} · cash", input.label),
+        };
+        out.push(PlannedSlice { owner: slice_owner(&input.fund_id, key), label, wanted: wanted(&cash, values[key], &Target::Flat, prices, quote), before: cash });
+    }
     Ok((out, notes))
 }
 
@@ -734,6 +931,7 @@ mod tests {
             split_day: true,
             capital: 1000.0,
             deposit: 0.0,
+            groups: Vec::new(),
         };
         let (plan, _) = plan_fund(&books, &input, &prices(), "USDT").unwrap();
         assert_eq!(plan[0].before, h(&[("SOL", 2.5), ("USDT", 300.0)]));
@@ -747,14 +945,217 @@ mod tests {
     fn a_member_that_joined_or_left_makes_a_split_day() {
         let books = |pairs: &[(&str, Holdings)]| pairs.iter().map(|(m, h)| (m.to_string(), h.clone())).collect::<BTreeMap<_, _>>();
         let members = |m: &[&str]| m.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let changed = |b: &BTreeMap<String, Holdings>, m: &[String], before: Option<&[String]>| changes(b, m, &[], before, &prices(), "USDT").fund;
         let a = h(&[("SOL", 1.0)]);
         // Nothing booked yet: the first run, not a change.
-        assert!(!membership_changed(&books(&[("a", Holdings::new())]), &members(&["a"]), &prices(), "USDT"));
-        assert!(!membership_changed(&books(&[("a", a.clone()), (CASH, Holdings::new())]), &members(&["a"]), &prices(), "USDT"));
+        assert!(!changed(&books(&[("a", Holdings::new())]), &members(&["a"]), None));
+        assert!(!changed(&books(&[("a", a.clone()), (CASH, Holdings::new())]), &members(&["a"]), None));
         // b joined without money; c left with money; a left with only rounding.
-        assert!(membership_changed(&books(&[("a", a.clone()), ("b", Holdings::new())]), &members(&["a", "b"]), &prices(), "USDT"));
-        assert!(membership_changed(&books(&[("a", a.clone()), ("c", h(&[("ETH", 0.01)]))]), &members(&["a"]), &prices(), "USDT"));
-        assert!(!membership_changed(&books(&[("a", a.clone()), ("c", h(&[("USDT", 0.2)]))]), &members(&["a"]), &prices(), "USDT"));
+        assert!(changed(&books(&[("a", a.clone()), ("b", Holdings::new())]), &members(&["a", "b"]), None));
+        assert!(changed(&books(&[("a", a.clone()), ("c", h(&[("ETH", 0.01)]))]), &members(&["a"]), None));
+        assert!(!changed(&books(&[("a", a.clone()), ("c", h(&[("USDT", 0.2)]))]), &members(&["a"]), None));
+        // With the last day's slices known: b was there and got nothing from the method, so no new split day; d is new.
+        let then = members(&["a", "b"]);
+        assert!(!changed(&books(&[("a", a.clone()), ("b", Holdings::new())]), &members(&["a", "b"]), Some(&then)));
+        assert!(changed(&books(&[("a", a.clone()), ("b", Holdings::new()), ("d", Holdings::new())]), &members(&["a", "b", "d"]), Some(&then)));
+    }
+
+    #[test]
+    fn a_fund_of_sub_funds_knows_which_level_changed() {
+        let books = |pairs: &[(&str, Holdings)]| pairs.iter().map(|(m, h)| (m.to_string(), h.clone())).collect::<BTreeMap<_, _>>();
+        let keys = |m: &[&str]| m.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let sol = h(&[("SOL", 1.0)]);
+        let base = books(&[("A/a", sol.clone()), ("A/b", sol.clone()), ("B/c", sol.clone())]);
+        let then = keys(&["A/a", "A/b", "B/c"]);
+        let at = |b: &BTreeMap<String, Holdings>, m: &[String], g: &[&str]| changes(b, m, &keys(g), Some(&then), &prices(), "USDT");
+        // Nothing changed.
+        assert_eq!(at(&base, &then, &["A", "B"]), Changes::default());
+        // d joined A: only A splits again.
+        let mut more = base.clone();
+        more.insert("A/d".into(), Holdings::new());
+        assert_eq!(at(&more, &keys(&["A/a", "A/b", "A/d", "B/c"]), &["A", "B"]), Changes { fund: false, groups: vec!["A".into()] });
+        // b left A with its money: A splits again.
+        assert_eq!(at(&base, &keys(&["A/a", "B/c"]), &["A", "B"]), Changes { fund: false, groups: vec!["A".into()] });
+        // A new sub-fund C joined: the whole fund splits again.
+        assert!(at(&base, &keys(&["A/a", "A/b", "B/c", "C/e"]), &["A", "B", "C"]).fund);
+        // B left with its money: the whole fund splits again.
+        assert!(at(&base, &keys(&["A/a", "A/b"]), &["A"]).fund);
+        // The fund held systems before it held sub-funds: their books sit outside every sub-fund.
+        let old = books(&[("a", sol.clone())]);
+        assert!(changes(&old, &keys(&["A/a"]), &keys(&["A"]), None, &prices(), "USDT").fund);
+    }
+
+    fn nested(split_day: bool, groups: Vec<GroupInput>, slices: &[(&str, &str)], split: &[(&str, f64)]) -> FundInput {
+        FundInput {
+            fund_id: "f".into(),
+            label: "F".into(),
+            slices: slices
+                .iter()
+                .map(|(m, coin)| SliceDay { member: m.to_string(), label: m.to_string(), target: Target::Hold(coin.to_string()), data_fresh: true })
+                .collect(),
+            split: Some(h(split)),
+            split_day,
+            capital: 1000.0,
+            deposit: 0.0,
+            groups,
+        }
+    }
+
+    fn group(id: &str, split: &[(&str, f64)], split_day: bool) -> GroupInput {
+        GroupInput { id: id.into(), label: id.into(), split: Some(h(split)), split_day }
+    }
+
+    fn worth(plan: &[PlannedSlice], owner: &str) -> f64 {
+        let slice = plan.iter().find(|s| s.owner == owner).unwrap_or_else(|| panic!("no slice {owner}"));
+        book_value(&slice.before, &prices(), "USDT", &mut Vec::new())
+    }
+
+    #[test]
+    fn the_first_run_of_a_fund_of_sub_funds_splits_by_both_levels() {
+        let input = nested(
+            true,
+            vec![group("A", &[("A/a", 0.5), ("A/b", 0.5)], true), group("B", &[("B/c", 0.6)], true)],
+            &[("A/a", "SOL"), ("A/b", "ETH"), ("B/c", "SOL")],
+            &[("A", 0.7), ("B", 0.2)],
+        );
+        let (plan, notes) = plan_fund(&BTreeMap::new(), &input, &prices(), "USDT").unwrap();
+        assert!((worth(&plan, "fund:f:A/a") - 350.0).abs() < 1e-9);
+        assert!((worth(&plan, "fund:f:A/b") - 350.0).abs() < 1e-9);
+        assert!((worth(&plan, "fund:f:B/c") - 120.0).abs() < 1e-9);
+        assert!((worth(&plan, "fund:f:B/cash") - 80.0).abs() < 1e-9);
+        assert!((worth(&plan, "fund:f:cash") - 100.0).abs() < 1e-9);
+        assert_eq!(plan.iter().find(|s| s.owner == "fund:f:B/cash").unwrap().label, "F · B · cash");
+        assert!(notes[0].contains("then by each sub-fund's"));
+    }
+
+    #[test]
+    fn the_funds_split_day_keeps_the_mix_of_a_sub_fund_that_does_not_split() {
+        // A: 600 in SOL (a) + 200 in ETH (b) = 800; B: 200. The fund splits 50/50 and only B rebalances too.
+        let books: BTreeMap<String, Holdings> = [
+            ("A/a".to_string(), h(&[("SOL", 3.0)])),
+            ("A/b".to_string(), h(&[("ETH", 0.05)])),
+            ("B/c".to_string(), h(&[("SOL", 1.0)])),
+            ("B/d".to_string(), Holdings::new()),
+        ]
+        .into_iter()
+        .collect();
+        let input = nested(
+            true,
+            vec![group("A", &[("A/a", 0.5), ("A/b", 0.5)], false), group("B", &[("B/c", 0.5), ("B/d", 0.5)], true)],
+            &[("A/a", "SOL"), ("A/b", "ETH"), ("B/c", "SOL"), ("B/d", "ETH")],
+            &[("A", 0.5), ("B", 0.5)],
+        );
+        let (plan, _) = plan_fund(&books, &input, &prices(), "USDT").unwrap();
+        // A keeps 3:1 with half the fund: 375 and 125.
+        assert!((worth(&plan, "fund:f:A/a") - 375.0).abs() < 1e-9);
+        assert!((worth(&plan, "fund:f:A/b") - 125.0).abs() < 1e-9);
+        // B takes its own split: 250 each.
+        assert!((worth(&plan, "fund:f:B/c") - 250.0).abs() < 1e-9);
+        assert!((worth(&plan, "fund:f:B/d") - 250.0).abs() < 1e-9);
+        let total: f64 = plan.iter().map(|s| book_value(&s.before, &prices(), "USDT", &mut Vec::new())).sum();
+        assert!((total - 1000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_sub_funds_own_split_day_moves_money_inside_it_only() {
+        let books: BTreeMap<String, Holdings> = [
+            ("A/a".to_string(), h(&[("SOL", 3.0)])),
+            ("A/b".to_string(), h(&[("ETH", 0.05)])),
+            ("B/c".to_string(), h(&[("SOL", 1.0)])),
+        ]
+        .into_iter()
+        .collect();
+        let input = nested(
+            false,
+            vec![group("A", &[("A/a", 0.5), ("A/b", 0.5)], true), group("B", &[("B/c", 1.0)], false)],
+            &[("A/a", "SOL"), ("A/b", "ETH"), ("B/c", "SOL")],
+            &[("A", 0.5), ("B", 0.5)],
+        );
+        let (plan, _) = plan_fund(&books, &input, &prices(), "USDT").unwrap();
+        assert!((worth(&plan, "fund:f:A/a") - 400.0).abs() < 1e-9);
+        assert!((worth(&plan, "fund:f:A/b") - 400.0).abs() < 1e-9);
+        assert!((worth(&plan, "fund:f:B/c") - 200.0).abs() < 1e-9);
+        // B did not split: its slice keeps its SOL; A's are refreshed to their targets.
+        let c = plan.iter().find(|s| s.owner == "fund:f:B/c").unwrap();
+        assert_eq!(c.before, h(&[("SOL", 1.0)]));
+    }
+
+    #[test]
+    fn a_sub_fund_that_left_gives_its_money_back_on_the_funds_split_day() {
+        let books: BTreeMap<String, Holdings> = [
+            ("A/a".to_string(), h(&[("SOL", 1.0)])),
+            ("B/c".to_string(), h(&[("ETH", 0.05)])),
+            ("B/cash".to_string(), h(&[("USDT", 50.0)])),
+        ]
+        .into_iter()
+        .collect();
+        let input = nested(true, vec![group("A", &[("A/a", 1.0)], false)], &[("A/a", "SOL")], &[("A", 1.0)]);
+        let (plan, _) = plan_fund(&books, &input, &prices(), "USDT").unwrap();
+        // 200 + 200 + 50 all to A.
+        assert!((worth(&plan, "fund:f:A/a") - 450.0).abs() < 1e-9);
+        for gone in ["fund:f:B/c", "fund:f:B/cash"] {
+            let slice = plan.iter().find(|s| s.owner == gone).unwrap();
+            assert!(slice.wanted.is_empty(), "{gone} keeps {:?}", slice.wanted);
+            assert!(worth(&plan, gone).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn small_moves_go_with_the_big_ones_so_the_books_still_add_up() {
+        // A: 250.80 in SOL (a) + 250.80 in ETH (b); B: 498.40 in SOL (c). The fund splits 50/50, neither sub-fund
+        // rebalances: A's books each give 0.80 (under MIN_MOVE), B's gets 1.60. All three move, or none would add up.
+        let books: BTreeMap<String, Holdings> = [
+            ("A/a".to_string(), h(&[("SOL", 1.254)])),
+            ("A/b".to_string(), h(&[("ETH", 0.0627)])),
+            ("B/c".to_string(), h(&[("SOL", 2.492)])),
+        ]
+        .into_iter()
+        .collect();
+        let input = nested(
+            true,
+            vec![group("A", &[("A/a", 0.5), ("A/b", 0.5)], false), group("B", &[("B/c", 1.0)], false)],
+            &[("A/a", "SOL"), ("A/b", "ETH"), ("B/c", "SOL")],
+            &[("A", 0.5), ("B", 0.5)],
+        );
+        let (plan, _) = plan_fund(&books, &input, &prices(), "USDT").unwrap();
+        let total: f64 = plan.iter().map(|s| book_value(&s.before, &prices(), "USDT", &mut Vec::new())).sum();
+        assert!((total - 1000.0).abs() < 1e-9, "the books hold {total}");
+        assert!((worth(&plan, "fund:f:A/a") - 250.0).abs() < 1e-9);
+        assert!((worth(&plan, "fund:f:A/b") - 250.0).abs() < 1e-9);
+        assert!((worth(&plan, "fund:f:B/c") - 500.0).abs() < 1e-9);
+        // A fund of systems too: two members just under MIN_MOVE, one over.
+        let books: BTreeMap<String, Holdings> =
+            [("a".to_string(), h(&[("SOL", 1.004)])), ("b".to_string(), h(&[("SOL", 1.004)])), ("c".to_string(), h(&[("SOL", 0.992)]))].into_iter().collect();
+        let mut flat = nested(true, Vec::new(), &[("a", "SOL"), ("b", "SOL"), ("c", "SOL")], &[("a", 1.0 / 3.0), ("b", 1.0 / 3.0), ("c", 1.0 / 3.0)]);
+        flat.capital = 0.0;
+        let (plan, _) = plan_fund(&books, &flat, &prices(), "USDT").unwrap();
+        let total: f64 = plan.iter().map(|s| book_value(&s.before, &prices(), "USDT", &mut Vec::new())).sum();
+        assert!((total - 600.0).abs() < 1e-9, "the books hold {total}");
+        for m in ["a", "b", "c"] {
+            assert!((worth(&plan, &format!("fund:f:{m}")) - 200.0).abs() < 1e-9);
+        }
+        // Only rounding everywhere: nothing moves.
+        let books: BTreeMap<String, Holdings> = [("a".to_string(), h(&[("SOL", 1.001)])), ("b".to_string(), h(&[("SOL", 0.999)]))].into_iter().collect();
+        let even = nested(true, Vec::new(), &[("a", "SOL"), ("b", "SOL")], &[("a", 0.5), ("b", 0.5)]);
+        let (plan, _) = plan_fund(&books, &even, &prices(), "USDT").unwrap();
+        assert_eq!(plan.iter().find(|s| s.owner == "fund:f:a").unwrap().before, h(&[("SOL", 1.001)]));
+    }
+
+    #[test]
+    fn a_deposit_into_a_fund_of_sub_funds_goes_by_both_splits() {
+        let books: BTreeMap<String, Holdings> =
+            [("A/a".to_string(), h(&[("SOL", 1.0)])), ("B/c".to_string(), h(&[("SOL", 1.0)]))].into_iter().collect();
+        let mut input = nested(
+            false,
+            vec![group("A", &[("A/a", 1.0)], false), group("B", &[("B/c", 0.5)], false)],
+            &[("A/a", "SOL"), ("B/c", "SOL")],
+            &[("A", 0.6), ("B", 0.4)],
+        );
+        input.deposit = 100.0;
+        let (plan, _) = plan_fund(&books, &input, &prices(), "USDT").unwrap();
+        assert!((worth(&plan, "fund:f:A/a") - 260.0).abs() < 1e-9);
+        assert!((worth(&plan, "fund:f:B/c") - 220.0).abs() < 1e-9);
+        assert!((worth(&plan, "fund:f:B/cash") - 20.0).abs() < 1e-9);
     }
 
     #[test]
@@ -769,6 +1170,7 @@ mod tests {
             split_day: true,
             capital: 0.0,
             deposit: 0.0,
+            groups: Vec::new(),
         };
         let (plan, _) = plan_fund(&books, &input, &prices(), "USDT").unwrap();
         let gone = plan.iter().find(|s| s.owner == "fund:f:gone").unwrap();

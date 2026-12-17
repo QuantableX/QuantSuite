@@ -67,7 +67,8 @@ export function useEngine() {
 
     // Funds
     listFunds: () => invoke<Fund[]>('plugin:systems|list_funds'),
-    saveFund: (fund: Fund) => invoke<Fund>('plugin:systems|save_fund', { fund }),
+    /** `parentId`: save it as a sub-fund of that fund too, in one step. */
+    saveFund: (fund: Fund, parentId?: string) => invoke<Fund>('plugin:systems|save_fund', { fund, parentId: parentId ?? null }),
     deleteFund: (fundId: string) => invoke<void>('plugin:systems|delete_fund', { fundId }),
     runFund: (fundId: string, live: boolean) => invoke<FundResult>('plugin:systems|run_fund', { fundId, live, full: true }),
 

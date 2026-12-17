@@ -307,14 +307,19 @@ export interface BacktestResult extends MarketContext {
 export type FundMethod = 'equal' | 'fixed' | 'profit' | 'sharpe' | 'sortino' | 'return_drawdown' | 'inverse_volatility' | 'kelly' | 'combined'
 export type FundRebalance = 'never' | 'weekly' | 'monthly' | 'quarterly'
 
-/** One amount split across several Manual systems: a portfolio of systems, which can trade them (Execution, `fund:<id>`). */
+/** One amount split across several Manual systems: a portfolio of systems, which can trade them (Execution, `fund:<id>`).
+ *  Or across sub-funds (card dbad98d5): other funds, one level deep; the fund splits between them by its own method,
+ *  each sub-fund between its systems by its own. A sub-fund's amount, deposit and dates are unused while it is one. */
 export interface Fund {
   id: string
   name: string
   amount: number
   /** Dollars added on the first close of every new month; split like the method splits that day. */
   monthlyDeposit: number
+  /** Its systems; empty for a fund of sub-funds. */
   members: string[]
+  /** Its sub-funds (fund ids, in order). Absent for a fund of systems. */
+  subFunds?: string[]
   method: FundMethod
   lookbackDays: number
   rebalance: FundRebalance
@@ -365,8 +370,12 @@ export interface FundDetails {
   cash: number
   cost: number
   nextRebalance: string | null
+  /** Its systems, or for a fund of sub-funds its sub-funds (their money, their share of the fund). */
   members: { id: string; name: string; heldDollars: number; targetDollars: number; targetShare: number }[]
-  rebalances: { date: string; cash: number; cost: number; values: Record<string, number> }[]
+  /** A fund of sub-funds: each sub-fund with its own rule and its systems (`targetShare`: of the sub-fund). */
+  subFunds?: FundSubDetails[]
+  /** `scope`: the sub-funds that moved money between their own systems that day; empty when the whole fund rebalanced. */
+  rebalances: { date: string; cash: number; cost: number; values: Record<string, number>; scope?: string[] }[]
   correlation: { ids: string[]; names: string[]; matrix: (number | null)[][] }
   robustness: {
     lookbacks: (FundCheck & { lookbackDays: number })[]
@@ -374,6 +383,18 @@ export interface FundDetails {
     beatsEqualEverywhere: boolean
     monteCarlo: { cagr_p5: number | null; cagr_p50: number | null; dd_p50: number | null; dd_p95: number | null; loss_1y: number | null; loss_3y: number | null; failed: boolean } | null
   }
+}
+
+export interface FundSubDetails {
+  id: string
+  name: string
+  method: FundMethod
+  rebalance: FundRebalance
+  nextRebalance: string | null
+  heldDollars: number
+  targetDollars: number
+  targetShare: number
+  members: { id: string; key: string; name: string; heldDollars: number; targetDollars: number; targetShare: number }[]
 }
 
 export type FundResult = BacktestResult & { fund: FundDetails }

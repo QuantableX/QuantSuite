@@ -23,11 +23,19 @@ onMounted(() => { void funds.load() })
     </div>
     <button class="btn qs-fund-rail__new" @click="router.push('/algo/manual/funds/new')"><Plus :size="14" /> New fund</button>
     <p v-if="funds.error" class="qs-fund-rail__error" role="alert">{{ funds.error }}</p>
-    <button v-for="f in funds.funds" :key="f.id" class="qs-fund-rail__item" :class="{ 'qs-fund-rail__item--active': fundId === f.id }"
-      :aria-current="fundId === f.id ? 'page' : undefined" :title="f.name" @click="open(f.id)">
-      <Landmark :size="16" :stroke-width="1.7" aria-hidden="true" />
-      <span class="qs-fund-rail__name">{{ f.name }}</span>
-    </button>
+    <template v-for="node in funds.tree" :key="node.fund.id">
+      <button class="qs-fund-rail__item" :class="{ 'qs-fund-rail__item--active': fundId === node.fund.id }"
+        :aria-current="fundId === node.fund.id ? 'page' : undefined" @click="open(node.fund.id)">
+        <Landmark :size="16" :stroke-width="1.7" aria-hidden="true" />
+        <span class="qs-fund-rail__name">{{ node.fund.name }}</span>
+      </button>
+      <!-- Its sub-funds, right under it. -->
+      <button v-for="s in node.subs" :key="s.id" class="qs-fund-rail__item qs-fund-rail__item--sub" :class="{ 'qs-fund-rail__item--active': fundId === s.id }"
+        :aria-current="fundId === s.id ? 'page' : undefined" :aria-label="`${s.name}, sub-fund of ${node.fund.name}`" @click="open(s.id)">
+        <Landmark :size="14" :stroke-width="1.7" aria-hidden="true" />
+        <span class="qs-fund-rail__name">{{ s.name }}</span>
+      </button>
+    </template>
   </section>
 </template>
 
@@ -37,6 +45,7 @@ onMounted(() => { void funds.load() })
 .qs-fund-rail__count { font-size: 10px; font-variant-numeric: tabular-nums; }
 .qs-fund-rail__new { display: flex; align-items: center; justify-content: center; gap: 5px; font-size: 11px; }
 .qs-fund-rail__item { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; padding: 9px 8px; border: 0; border-radius: 6px; background: transparent; color: var(--qs-text-secondary); cursor: pointer; text-align: left; }
+.qs-fund-rail__item--sub { padding: 7px 8px 7px 26px; }
 .qs-fund-rail__item:hover, .qs-fund-rail__item--active { background: var(--qs-bg-hover); color: var(--qs-text); }
 .qs-fund-rail__item--active { box-shadow: inset 2px 0 var(--qs-accent); }
 .qs-fund-rail__item:focus-visible { outline: 2px solid var(--qs-accent); outline-offset: -2px; }

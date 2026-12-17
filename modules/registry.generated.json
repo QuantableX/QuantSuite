@@ -1923,7 +1923,7 @@
       "module": "algo",
       "name": "list_funds",
       "command": "plugin:systems|list_funds",
-      "description": "List the Manual funds: amount, member systems, split method, lookback, rebalance and cap. A fund plans and evaluates; it places no orders.",
+      "description": "List the Manual funds: amount, member systems or sub-funds (`subFunds`: other funds, one level deep), split method, lookback, rebalance and cap. A sub-fund's own amount, deposit and dates are unused while it is one: its fund's apply. Listing places no orders.",
       "sideEffects": "read"
     },
     {
@@ -1931,7 +1931,7 @@
       "module": "algo",
       "name": "run_fund",
       "command": "plugin:systems|run_fund",
-      "description": "Backtest a Manual fund over its members' own equity: every split method against Equal, rebalances, correlation and robustness. Places no orders. Set live to run through today from the fund's live start. Can take long: the call waits up to 60 minutes.",
+      "description": "Backtest a Manual fund over its members' own equity: every split method against Equal, rebalances, correlation and robustness. A fund of sub-funds splits between its sub-funds by its method and each sub-fund between its systems by its own (fund.subFunds); each sub-fund by itself is a benchmark column. A sub-fund run alone uses its fund's money and dates. Places no orders. Set live to run through today from the fund's live start. Can take long: the call waits up to 60 minutes.",
       "sideEffects": "compute",
       "inputSchema": {
         "type": "object",

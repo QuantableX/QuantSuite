@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use serde_json::json;
 
 use super::engine::Engine;
-use super::fund::{plan_fund, pool_owner, pool_run_id, run_batch, slice_owner, Batch, FundInput, PlannedSlice, SliceDay, CASH};
+use super::fund::{group_cash, plan_fund, pool_owner, pool_run_id, run_batch, slice_owner, Batch, FundInput, GroupInput, PlannedSlice, SliceDay, CASH};
 use super::portfolio_tests::{db, refs, MockSpot};
 use super::store::{self, Holdings, RunStatus, RunStore, SqliteStore, Target};
 use super::venue::ExecutionVenue;
@@ -31,15 +31,17 @@ fn fund(id: &str, slices: &[(&str, Target)], split: Option<&[(&str, f64)]>, spli
         split_day,
         capital: 1000.0,
         deposit: 0.0,
+        groups: Vec::new(),
     }
 }
 
-/// The books of a fund's members as the store has them.
+/// The books of a fund's members (and its sub-funds' cash) as the store has them.
 fn books(store: &SqliteStore, account: &str, f: &FundInput) -> BTreeMap<String, Holdings> {
     f.slices
         .iter()
         .map(|s| s.member.clone())
         .chain([CASH.to_string()])
+        .chain(f.groups.iter().map(|g| group_cash(&g.id)))
         .map(|m| {
             let book = store.holdings(&slice_owner(&f.fund_id, &m), account).unwrap();
             (m, book)
@@ -291,4 +293,56 @@ fn stop_all_trading_moves_nothing_not_even_between_the_books() {
     assert!(venue.sent().is_empty());
     assert_eq!(book(&store, acct, "f", "a"), h(&[("SOL", 1.0)]));
     assert_eq!(book(&store, acct, "g", "b"), h(&[("USDT", 200.0)]));
+}
+
+#[test]
+fn a_fund_of_sub_funds_trades_both_levels_netted_and_its_books_add_up() {
+    let conn = db();
+    let store = SqliteStore { conn: &conn };
+    let venue = MockSpot::new();
+    let acct = "acct-subfunds";
+    venue.fund("USDT", 1000.0);
+    let engine = Engine::default();
+    let map = |pairs: &[(&str, f64)]| pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect::<BTreeMap<_, _>>();
+    let slice = |m: &str, coin: &str| SliceDay { member: m.into(), label: m.into(), target: Target::Hold(coin.into()), data_fresh: true };
+    // Sub-fund A: a (SOL) and b (ETH), 50/50; sub-fund B: c (SOL) alone. Neither rebalances by itself here.
+    let day = |split: &[(&str, f64)]| FundInput {
+        fund_id: "p".into(),
+        label: "P".into(),
+        slices: vec![slice("A/a", "SOL"), slice("A/b", "ETH"), slice("B/c", "SOL")],
+        split: Some(map(split)),
+        split_day: true,
+        capital: 1000.0,
+        deposit: 0.0,
+        groups: vec![
+            GroupInput { id: "A".into(), label: "A".into(), split: Some(map(&[("A/a", 0.5), ("A/b", 0.5)])), split_day: false },
+            GroupInput { id: "B".into(), label: "B".into(), split: Some(map(&[("B/c", 1.0)])), split_day: false },
+        ],
+    };
+
+    // Day 1: 1,000 by both splits. A/a's 250 and B/c's 500 in SOL go out as one order; A/b's 250 buy ETH.
+    let out = run_batch(&engine, &store, &venue, &batch(&store, acct, "2026-12-01", &[day(&[("A", 0.5), ("B", 0.5)])])).unwrap();
+    assert_eq!(out.record.status, RunStatus::Done, "{:?}", out.record.errors);
+    let mut sent = venue.sent();
+    sent.sort();
+    assert_eq!(sent, ["buy ETHUSDT", "buy SOLUSDT"]);
+    let worth = |m: &str| value(&book(&store, acct, "p", m));
+    assert!((worth("A/a") - 250.0).abs() < 2.0 && (worth("A/b") - 250.0).abs() < 2.0 && (worth("B/c") - 500.0).abs() < 3.0);
+
+    // Day 2: the fund splits 80/20. A keeps its own 1:1 mix with 80 %, B gives back: B's spare SOL is A/a's in the
+    // books, only the rest is sold, and A/b's ETH is bought.
+    let total = worth("A/a") + worth("A/b") + worth("B/c");
+    let out = run_batch(&engine, &store, &venue, &batch(&store, acct, "2026-12-02", &[day(&[("A", 0.8), ("B", 0.2)])])).unwrap();
+    assert_eq!(out.record.status, RunStatus::Done, "{:?}", out.record.errors);
+    assert_eq!(venue.sent()[2..], ["sell SOLUSDT", "buy ETHUSDT"]);
+    assert!(((worth("A/a") + worth("A/b")) / total - 0.8).abs() < 0.01, "A has {} of {total}", worth("A/a") + worth("A/b"));
+    assert!((worth("A/a") / worth("A/b") - 1.0).abs() < 0.02, "A keeps its mix");
+    assert!((worth("B/c") / total - 0.2).abs() < 0.01);
+    // The books add up to what the account holds.
+    let account: BTreeMap<String, f64> = venue.balances().unwrap().into_iter().map(|b| (b.asset, b.free)).collect();
+    let owners = ["A/a", "A/b", "B/c", CASH, "A/cash", "B/cash"];
+    for asset in ["ETH", "SOL", "USDT"] {
+        let booked: f64 = owners.iter().map(|m| book(&store, acct, "p", m).get(asset).copied().unwrap_or(0.0)).sum();
+        assert!((booked - account.get(asset).copied().unwrap_or(0.0)).abs() < 1e-6, "{asset}: books {booked} vs account {account:?}");
+    }
 }

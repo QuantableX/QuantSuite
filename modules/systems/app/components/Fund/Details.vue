@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** A fund's result beside its metrics: today's split, the rebalances, how alike the members are, and the robustness checks. */
 import type { BacktestResult, FundDetails } from '#systems/types'
-import { money, percent } from '#systems/utils/funds'
+import { FUND_METHODS, money, percent } from '#systems/utils/funds'
 
 const props = defineProps<{ result: BacktestResult & { fund: FundDetails } }>()
 type Tab = 'positions' | 'split' | 'rebalances' | 'correlation' | 'robustness'
@@ -14,6 +14,11 @@ const tabs: { id: Tab; label: string }[] = [
   { id: 'robustness', label: 'Robustness' },
 ]
 const fund = computed(() => props.result.fund)
+/** A fund of sub-funds: the Split tab lists each sub-fund with its systems under it. */
+const subs = computed(() => fund.value.subFunds ?? null)
+/** Sub-funds that moved money only between their own systems: the Rebalances tab says which. */
+const scoped = computed(() => fund.value.rebalances.some(r => r.scope?.length))
+const methodName = (id: string) => FUND_METHODS.find(m => m.id === id)?.label ?? id
 const memberName = (id: string) => fund.value.members.find(m => m.id === id)?.name ?? id
 const robust = computed(() => fund.value.robustness)
 const mc = computed(() => robust.value.monteCarlo)
@@ -71,7 +76,26 @@ function heat(value: number | null) {
       </template>
 
       <template v-else-if="tab === 'split'">
-        <table class="qs-fund-details__table">
+        <table v-if="subs" class="qs-fund-details__table">
+          <thead><tr><th>Sub-fund · system</th><th class="num">Held</th><th class="num">Split now</th><th class="num">Share</th></tr></thead>
+          <tbody>
+            <template v-for="s in subs" :key="s.id">
+              <tr class="qs-fund-details__group">
+                <td class="qs-fund-details__name">{{ s.name }} <span class="qs-fund-details__muted">· {{ methodName(s.method) }}{{ s.nextRebalance ? `, next ${s.nextRebalance}` : '' }}</span></td>
+                <td class="num mono">{{ money(s.heldDollars) }}</td>
+                <td class="num mono">{{ money(s.targetDollars, 0) }}</td>
+                <td class="num mono">{{ percent(s.targetShare) }}</td>
+              </tr>
+              <tr v-for="m in s.members" :key="m.key">
+                <td class="qs-fund-details__name qs-fund-details__inner">{{ m.name }}</td>
+                <td class="num mono">{{ money(m.heldDollars) }}</td>
+                <td class="num mono">{{ money(m.targetDollars, 0) }}</td>
+                <td class="num mono">{{ percent(m.targetShare) }}</td>
+              </tr>
+            </template>
+          </tbody>
+        </table>
+        <table v-else class="qs-fund-details__table">
           <thead><tr><th>System</th><th class="num">Held</th><th class="num">Split now</th><th class="num">Share</th></tr></thead>
           <tbody>
             <tr v-for="m in fund.members" :key="m.id">
@@ -82,6 +106,7 @@ function heat(value: number | null) {
             </tr>
           </tbody>
         </table>
+        <p v-if="subs" class="qs-fund-details__note">A sub-fund's share is of the whole fund; a system's, of its sub-fund.</p>
         <div class="qs-fund-details__facts">
           <span>Value <b class="mono">{{ money(fund.value) }}</b></span>
           <template v-if="fund.putIn != null">
@@ -98,10 +123,11 @@ function heat(value: number | null) {
       <template v-else-if="tab === 'rebalances'">
         <p v-if="!fund.rebalances.length" class="qs-fund-details__note">No rebalance in this window.</p>
         <table v-else class="qs-fund-details__table">
-          <thead><tr><th>Date</th><th v-for="m in fund.members" :key="m.id" class="num" :title="m.name">{{ m.name }}</th><th class="num">Cash</th><th class="num">Cost</th></tr></thead>
+          <thead><tr><th>Date</th><th v-if="scoped">What</th><th v-for="m in fund.members" :key="m.id" class="num" :title="m.name">{{ m.name }}</th><th class="num">Cash</th><th class="num">Cost</th></tr></thead>
           <tbody>
             <tr v-for="r in fund.rebalances" :key="r.date">
               <td class="mono">{{ r.date }}</td>
+              <td v-if="scoped">{{ r.scope?.length ? r.scope.join(', ') : 'Whole fund' }}</td>
               <td v-for="m in fund.members" :key="m.id" class="num mono">{{ money(r.values[m.id] ?? 0, 0) }}</td>
               <td class="num mono">{{ money(r.cash, 0) }}</td>
               <td class="num mono">{{ money(r.cost) }}</td>
@@ -168,5 +194,8 @@ function heat(value: number | null) {
 .qs-fund-details__facts b.qs-fund-details__up { color: var(--qs-success); }
 .qs-fund-details__facts b.qs-fund-details__down { color: var(--qs-error); }
 .qs-fund-details__note { margin: 0; font-size: 12px; line-height: 1.5; color: var(--qs-text-muted); }
+.qs-fund-details__group td { color: var(--qs-text); font-weight: 500; }
+.qs-fund-details__muted { color: var(--qs-text-muted); font-weight: 400; }
+.qs-fund-details__table td.qs-fund-details__inner { padding-left: 18px; color: var(--qs-text-secondary); }
 .qs-fund-details__warn { color: var(--qs-error); }
 </style>
