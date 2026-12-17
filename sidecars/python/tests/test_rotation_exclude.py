@@ -91,7 +91,10 @@ class RestrictedUniverseTests(unittest.TestCase):
         with patch.object(rpc, 'RankingRegistry', return_value=registry()), \
              patch.object(rpc, 'OhlcvFetcher', return_value=fetcher()):
             live = rpc._method_live({'config': config})
-            backtest = rpc._method_backtest({'config': {**config, 'startDate': '2026-09-10', 'endDate': '2026-09-30'}})
+            # The live replay warms its EMA cross up like the live signal (7be09ed7, 2026-12-08): 21 x 8 bars, at
+            # least 180 on daily candles. The backtest of the same window does the same (card cae2977a).
+            backtest = rpc._method_backtest({'config': {**config, 'startDate': '2026-09-10', 'endDate': '2026-09-30',
+                                                        'warmEmaBars': 180}})
         return live, backtest
 
     def test_backtest_and_live_hold_the_same_coins_under_the_restriction(self):
