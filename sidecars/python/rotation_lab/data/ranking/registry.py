@@ -7,6 +7,7 @@ import logging
 from dataclasses import dataclass
 from typing import Callable, Collection
 
+from ... import result_cache
 from ...config import RankingResolution, RankingSource
 from ..cache import Cache, get_default_cache
 from .base import RankedCoin, RankingProvider
@@ -82,6 +83,7 @@ class RankingRegistry:
                 )
             except Exception as exc:  # noqa: BLE001
                 log.warning("Provider %s failed for %s: %s", prov.name, on_date, exc)
+                result_cache.trouble(f"ranking provider {prov.name} failed")
                 errors.append(f"{prov.name}: {exc}")
                 if source != RankingSource.AUTO:
                     raise
@@ -95,6 +97,7 @@ class RankingRegistry:
                 kept = [c for c in coins[skip:] if c.symbol.upper() not in dropped]
                 return ResolvedRanking(provider=prov.name, coins=kept)
             log.info("Provider %s returned empty for %s; trying fallback", prov.name, on_date)
+            result_cache.trouble(f"ranking provider {prov.name} returned nothing")
             errors.append(f"{prov.name}: no ranking data")
         if errors:
             raise RuntimeError(

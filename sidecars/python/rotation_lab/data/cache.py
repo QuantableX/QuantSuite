@@ -103,6 +103,27 @@ SCHEMA = [
     """,
 ]
 
+# Every change to the candles or the rankings, by any process and any code, raises the data generation in meta
+# (card 6c2ab607, 2026-12-17). A saved run result (rotation_lab.result_cache) is only valid for the generation it
+# was computed on. One step per changed row, so a process can tell its own changes (Cache.data_changes) apart.
+DATA_GEN_KEY = "data_gen_v1"
+# A random name per database file: a cache made anew counts from 0 again, and must not meet the results of the old.
+DATA_ID_KEY = "data_id_v1"
+DATA_TABLES = ("rankings", "ohlcv", "ohlcv_intraday")
+# The rows are made here, never inside the triggers: an outer INSERT OR REPLACE imposes its conflict policy on the
+# statements of a trigger, so an INSERT OR IGNORE there reset the generation on every replaced candle.
+SCHEMA.append(f"INSERT OR IGNORE INTO meta(key, value) VALUES ('{DATA_GEN_KEY}', '0');")
+SCHEMA.append(f"INSERT OR IGNORE INTO meta(key, value) VALUES ('{DATA_ID_KEY}', lower(hex(randomblob(16))));")
+SCHEMA += [
+    f"""
+    CREATE TRIGGER IF NOT EXISTS data_gen_{table}_{event.lower()} AFTER {event} ON {table}
+    BEGIN
+        UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = '{DATA_GEN_KEY}';
+    END;
+    """
+    for table in DATA_TABLES for event in ("INSERT", "UPDATE", "DELETE")
+]
+
 
 @dataclass(frozen=True)
 class RankingRow:
@@ -170,8 +191,33 @@ class Cache:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._con: sqlite3.Connection | None = None
+        # Rows of DATA_TABLES this instance changed, per thread (the engine's ranking archive writes from its own):
+        # the share of the data generation that is the calling thread's own.
+        self._own = threading.local()
         if not self.read_only:
             self._init_schema()
+
+    @property
+    def data_changes(self) -> int:
+        return getattr(self._own, "changes", 0)
+
+    @data_changes.setter
+    def data_changes(self, value: int) -> None:
+        self._own.changes = value
+
+    def data_generation(self) -> int | None:
+        """The data generation (DATA_GEN_KEY): raised by every change to the candles or rankings. None when this
+        cache has none (read-only, or made before the triggers): then no saved result can be trusted."""
+        with self._conn() as con:
+            row = con.execute("SELECT value FROM meta WHERE key=?", (DATA_GEN_KEY,)).fetchone()
+        try:
+            return int(row[0]) if row else None
+        except (TypeError, ValueError):
+            return None
+
+    def data_identity(self) -> str | None:
+        """This database file's random name (DATA_ID_KEY), or None."""
+        return self.get_meta(DATA_ID_KEY)
 
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
@@ -229,7 +275,7 @@ class Cache:
             "symbol, name, market_cap, price, fetched_at) VALUES (?,?,?,?,?,?,?,?,?)"
         )
         with self._conn() as con:
-            con.executemany(
+            self.data_changes += con.executemany(
                 sql,
                 [
                     (
@@ -238,7 +284,7 @@ class Cache:
                     )
                     for r in rows
                 ],
-            )
+            ).rowcount
         return len(rows)
 
     def get_ranking(
@@ -328,17 +374,17 @@ class Cache:
             if not inserted.rowcount:
                 return
             if tf == "1d":
-                con.execute(
+                self.data_changes += con.execute(
                     "DELETE FROM ohlcv WHERE coin_key=? AND day >= "
                     "(SELECT date(MAX(day), '-1 day') FROM ohlcv WHERE coin_key=?)",
                     (coin_key, coin_key),
-                )
+                ).rowcount
             else:
-                con.execute(
+                self.data_changes += con.execute(
                     "DELETE FROM ohlcv_intraday WHERE coin_key=? AND tf=? AND ts = "
                     "(SELECT MAX(ts) FROM ohlcv_intraday WHERE coin_key=? AND tf=?)",
                     (coin_key, tf, coin_key, tf),
-                )
+                ).rowcount
 
     def upsert_ohlcv(self, rows: Iterable[OhlcvRow]) -> int:
         rows = list(rows)
@@ -349,7 +395,7 @@ class Cache:
             "volume, source, approx) VALUES (?,?,?,?,?,?,?,?,?)"
         )
         with self._conn() as con:
-            con.executemany(
+            self.data_changes += con.executemany(
                 sql,
                 [
                     (
@@ -358,7 +404,7 @@ class Cache:
                     )
                     for r in rows
                 ],
-            )
+            ).rowcount
         return len(rows)
 
     def insert_missing_ohlcv(self, rows: Iterable[OhlcvRow]) -> int:
@@ -371,7 +417,7 @@ class Cache:
             "volume, source, approx) VALUES (?,?,?,?,?,?,?,?,?)"
         )
         with self._conn() as con:
-            con.executemany(
+            self.data_changes += con.executemany(
                 sql,
                 [
                     (
@@ -380,7 +426,7 @@ class Cache:
                     )
                     for r in rows
                 ],
-            )
+            ).rowcount
         return len(rows)
 
     def latest_ohlcv_source(self, coin_key: str) -> str | None:
@@ -437,7 +483,7 @@ class Cache:
             "low, close, volume, source, approx) VALUES (?,?,?,?,?,?,?,?,?,?)"
         )
         with self._conn() as con:
-            con.executemany(
+            self.data_changes += con.executemany(
                 sql,
                 [
                     (
@@ -446,7 +492,7 @@ class Cache:
                     )
                     for r in rows
                 ],
-            )
+            ).rowcount
         return len(rows)
 
     def get_ohlcv_intraday_range(

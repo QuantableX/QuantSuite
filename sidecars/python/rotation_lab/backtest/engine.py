@@ -45,6 +45,7 @@ from typing import Callable
 import numpy as np
 import pandas as pd
 
+from .. import result_cache
 from ..config import IndicatorConfig, RankingResolution, RankingSource, RunConfig, TotalBreakoutConfig, TrendKind
 from ..data.cache import get_default_cache
 from ..data.ohlcv import CoinRef, OhlcvFetcher, confirmed_frame, utc_now
@@ -443,6 +444,7 @@ def with_path(frame: pd.DataFrame, paths, ref: CoinRef, start: dt.date, end: dt.
         path = paths(ref, start, end, timeframe)
     except Exception as exc:  # noqa: BLE001 - the stand-in candle, and the run's notes say so
         log.warning("Finer candles failed for %s: %s", ref.symbol, exc)
+        result_cache.trouble("finer candles failed")
         return frame
     if not isinstance(path, pd.DataFrame) or path.empty:
         return frame
@@ -592,6 +594,7 @@ class BacktestEngine:
                                       config.end_date, config.cadence.ccxt_timeframe)
             except Exception as exc:  # noqa: BLE001
                 log.warning("BTC benchmark unavailable: %s", exc)
+                result_cache.trouble("BTC benchmark unavailable")
                 loaded.failed.append("BTC")
         return loaded.failed
 
@@ -686,6 +689,7 @@ class BacktestEngine:
                 series = self.ohlcv.get_series(ref, fetch_start, config.end_date, timeframe)
             except Exception as exc:  # noqa: BLE001
                 log.warning("OHLCV failed for %s: %s", coin.symbol, exc)
+                result_cache.trouble("a coin failed to load")
                 failed.append(coin.symbol)
                 continue
             frame = confirmed_frame(series.frame, timeframe, as_of)
@@ -923,6 +927,7 @@ class BacktestEngine:
                     btc_frame = series.frame
             except Exception as exc:  # noqa: BLE001
                 log.warning("BTC benchmark unavailable: %s", exc)
+                result_cache.trouble("BTC benchmark unavailable")
                 notes.append(f"BTC benchmark unavailable: {exc}")
 
         if btc_frame is None or btc_frame.empty:

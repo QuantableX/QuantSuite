@@ -42,7 +42,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from . import __version__, funds
+from . import __version__, funds, result_cache
 from .backtest.engine import USD_SYMBOL, BacktestEngine, HoldingTrade, pair_scores, top_scored, with_path
 from .backtest.metrics import METRIC_LABELS, PerformanceMetrics, compute_metrics
 from .backtest.signals import pair_signal
@@ -56,7 +56,7 @@ from .config import (
     RunConfig,
     default_cache_path,
 )
-from .data.cache import get_default_cache
+from .data.cache import DATA_GEN_KEY, DATA_ID_KEY, get_default_cache
 from .data.ohlcv import CoinRef, OhlcvFetcher
 from .data.ranking.registry import RankingRegistry
 
@@ -732,7 +732,34 @@ def _method_single_live(cfg: RunConfig, params: dict[str, Any], *, progress) -> 
                                   "closedAt": closed_at}}
 
 
+def _saved_or_computed(method: str, params: dict[str, Any], compute, progress_callback) -> dict[str, Any]:
+    """The saved result of an identical earlier run (``result_cache``), else ``compute()``'s, saved for the next.
+
+    Looked up before anything heavy loads: a hit answers in about a second instead of the whole run."""
+    run = result_cache.Run(method, params, cache=get_default_cache)
+    saved = run.saved()
+    if saved is not None:
+        payload, computed_at = saved
+        if isinstance(payload.get("notes"), list):
+            payload["notes"].append(f"Saved result of an identical run ({computed_at.replace('T', ' ')} UTC): same "
+                                    "settings, code and data, so nothing was computed again.")
+        label, value = "Saved result of an identical run", 1.0
+        if progress_callback is not None:
+            progress_callback(label, value)
+        else:
+            _notify("progress", {"label": label, "value": value})
+        return payload
+    payload = compute()
+    run.keep(_finite(payload), default=_json_default)
+    return payload
+
+
 def _method_backtest(params: dict[str, Any], *, progress_callback=None) -> dict[str, Any]:
+    return _saved_or_computed("backtest", params, lambda: _compute_backtest(params, progress_callback=progress_callback),
+                              progress_callback)
+
+
+def _compute_backtest(params: dict[str, Any], *, progress_callback=None) -> dict[str, Any]:
     cfg = _build_config(params.get("config") or {})
     progress_value = 0.0
 
@@ -824,6 +851,12 @@ def _member_curve(raw: dict[str, Any], label: str, progress) -> tuple[pd.Series,
     cached = _MEMBER_CURVES.get(key)
     if cached is not None:
         return cached
+    # Across processes too: a member whose settings, code and data are unchanged is not run again (result_cache).
+    run = result_cache.Run("member", curve_raw, cache=get_default_cache)
+    saved = run.saved(binary=True)
+    if saved is not None:
+        _MEMBER_CURVES[key] = saved[0]
+        return saved[0]
     cfg = _build_config({**raw, "compareTrends": []})
     engine = BacktestEngine(
         registry=RankingRegistry(get_default_cache(), progress=lambda text: progress(f"{label}: {text}", None)),
@@ -835,6 +868,7 @@ def _member_curve(raw: dict[str, Any], label: str, progress) -> tuple[pd.Series,
         raise ValueError(f"{label} has no equity curve in its window: " + "; ".join(result.notes[-2:]))
     holdings = funds.daily_holdings(result.held_asset, result.held_weights, _cash_symbol(cfg))
     _MEMBER_CURVES[key] = (curve, holdings)
+    run.keep((curve, holdings), binary=True)
     return curve, holdings
 
 
@@ -975,6 +1009,11 @@ def _fund_methods(rule_raw: dict[str, Any]) -> list[str]:
 
 
 def _method_fund(params: dict[str, Any], *, progress_callback=None) -> dict[str, Any]:
+    return _saved_or_computed("fund", params, lambda: _compute_fund(params, progress_callback=progress_callback),
+                              progress_callback)
+
+
+def _compute_fund(params: dict[str, Any], *, progress_callback=None) -> dict[str, Any]:
     """A fund over its members' own equity. ``live`` runs them through today and holds money from ``liveStartDate``.
     A fund of sub-funds (``subFunds`` given) runs in ``_fund_of_funds``."""
     if params.get("subFunds") is not None:
@@ -1274,7 +1313,9 @@ def _method_clear_cache(params: dict[str, Any]) -> dict[str, Any]:
             con.execute("DELETE FROM meta WHERE key LIKE 'ohlcv_first%' OR key LIKE 'ohlcv_confirmed_v1:%'")
         if scope == "all":
             con.execute("DELETE FROM coin_map")
-            con.execute("DELETE FROM meta")
+            # The data generation and the file's name stay: saved results are judged by them (result_cache).
+            con.execute("DELETE FROM meta WHERE key NOT IN (?, ?)", (DATA_GEN_KEY, DATA_ID_KEY))
+    result_cache.clear(cache.path)
     return {"ok": True, "scope": scope}
 
 

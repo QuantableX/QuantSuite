@@ -34,6 +34,7 @@ from typing import Iterable
 import requests
 from bs4 import BeautifulSoup
 
+from ... import result_cache
 from ...config import RankingResolution
 from ..cache import Cache, RankingRow, get_default_cache
 from ..stablecoins import ExclusionList, build_default_stablecoin_list, build_default_wrapped_list
@@ -216,6 +217,7 @@ class CmcSnapshotProvider(RankingProvider):
             cached = self.cache.get_ranking(self.name, snap)
             if cached:
                 log.warning("CMC fetch failed (%s); using stale cache: %s", snap, exc)
+                result_cache.trouble("CMC snapshot stale")
                 return cached
             raise CmcSnapshotScraperError(f"Could not fetch CMC snapshot {snap}: {exc}") from exc
         self.cache.upsert_ranking(rows)

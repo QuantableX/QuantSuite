@@ -29,6 +29,7 @@ from dataclasses import dataclass
 import pandas as pd
 import requests
 
+from .. import result_cache
 from .cache import Cache, OhlcvBar, OhlcvRow, get_default_cache
 
 log = logging.getLogger(__name__)
@@ -293,12 +294,14 @@ class CoinGeckoIdResolver:
                 if r.status_code == 429:
                     log.warning("CoinGecko rate-limited the id listing (page %s)", page)
                     self.failed = True
+                    result_cache.trouble("CoinGecko id listing rate-limited")
                     return
                 r.raise_for_status()
                 entries = r.json() or []
             except Exception as exc:  # noqa: BLE001
                 log.warning("CoinGecko id listing failed (page %s): %s", page, exc)
                 self.failed = True
+                result_cache.trouble("CoinGecko id listing failed")
                 return
             if not entries:
                 return
@@ -356,6 +359,17 @@ class OhlcvFetcher:
         )
 
     # ------------------------------------------------------------------ #
+
+    @property
+    def _fetch_errors(self) -> int:
+        return getattr(self, "_errors", 0)
+
+    @_fetch_errors.setter
+    def _fetch_errors(self, value: int) -> None:
+        # Every increment is a failed request: a run that saw one keeps no saved result (rotation_lab.result_cache).
+        if value > getattr(self, "_errors", 0):
+            result_cache.trouble("a candle request failed")
+        self._errors = value
 
     def pair_markets(self, exchange: str) -> list[str]:
         """Public spot markets only; no account or execution permissions."""
@@ -1055,6 +1069,7 @@ class OhlcvFetcher:
                 log.warning("CCXT load_markets failed for %s: %s", name, exc)
                 self._markets[name] = {}
                 self._markets_failed.add(name)
+                result_cache.trouble(f"{name} markets did not load")
             self._exchanges[name] = ex
         return self._exchanges[name]
 
