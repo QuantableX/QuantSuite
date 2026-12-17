@@ -402,5 +402,209 @@ class Robustness(unittest.TestCase):
         self.assertIsNone(early["beatsEqual"])
 
 
+class SubFunds(unittest.TestCase):
+    """A fund of sub-funds (card dbad98d5): the fund splits between its sub-funds, each sub-fund between its systems."""
+
+    def two(self, days=900, inner=("equal", "never"), fee=0.0, seed=3):
+        frame = curves(days=days, seed=seed, drifts=(0.002, 0.001, -0.0005, 0.0015, 0.0, 0.0008))
+        a = frame[["m0", "m1", "m2"]]
+        b = frame[["m3", "m4", "m5"]]
+        method, rebalance = inner
+        subs = [f.SubFund("A", a, f.FundRule(method=method, rebalance=rebalance, fee_rate=fee)),
+                f.SubFund("B", b, f.FundRule(method=method, rebalance=rebalance, fee_rate=fee))]
+        return frame, f.fund_tree(subs)
+
+    def assertSameRun(self, nested, flat):
+        np.testing.assert_allclose(nested.equity.to_numpy(), flat.equity.to_numpy(), rtol=0, atol=1e-12)
+        np.testing.assert_allclose(nested.value.to_numpy(), flat.value.to_numpy(), rtol=0, atol=1e-12)
+        np.testing.assert_allclose(nested.put_in.to_numpy(), flat.put_in.to_numpy(), rtol=0, atol=1e-12)
+        self.assertAlmostEqual(nested.cost, flat.cost, places=12)
+
+    def test_equal_on_both_levels_without_rebalancing_is_one_flat_fund_of_all_systems(self):
+        frame, tree = self.two(fee=0.002)
+        start = frame.index[200]
+        nested = f.run_nested(tree, f.FundRule(method="equal", rebalance="never"), start, deposit=0.1)
+        flat = f.run_fund(frame, f.FundRule(method="equal", rebalance="never", fee_rate=0.002), start, deposit=0.1)
+        self.assertSameRun(nested, flat)
+        slices = nested.member_values.rename(columns=lambda k: k.split("/", 1)[1])[list(frame.columns)]
+        np.testing.assert_allclose(slices.to_numpy(), flat.member_values.to_numpy(), rtol=0, atol=1e-12)
+
+    def test_equal_on_both_levels_rebalancing_monthly_is_one_flat_fund_too(self):
+        frame, tree = self.two(inner=("equal", "monthly"), fee=0.002)
+        nested = f.run_nested(tree, f.FundRule(method="equal", rebalance="monthly"), frame.index[100], deposit=0.05)
+        flat = f.run_fund(frame, f.FundRule(method="equal", rebalance="monthly", fee_rate=0.002), frame.index[100], deposit=0.05)
+        self.assertSameRun(nested, flat)
+        self.assertEqual(len(nested.rebalances), len(flat.rebalances))
+        self.assertTrue(all(r.scope == () for r in nested.rebalances))
+
+    def test_one_sub_fund_is_that_sub_fund_by_itself(self):
+        frame = curves(days=900, seed=5)
+        rule = f.FundRule(method="sharpe", lookback_days=90, rebalance="monthly", cap_pct=60, fee_rate=0.001)
+        tree = f.fund_tree([f.SubFund("only", frame, rule)])
+        nested = f.run_nested(tree, f.FundRule(method="equal", rebalance="quarterly"), frame.index[300], deposit=0.1)
+        alone = f.run_fund(frame, rule, frame.index[300], deposit=0.1)
+        self.assertSameRun(nested, alone)
+
+    def test_the_funds_rebalance_keeps_the_mix_of_a_sub_fund_that_does_not_rebalance(self):
+        frame, tree = self.two(inner=("equal", "never"))
+        run = f.run_nested(tree, f.FundRule(method="fixed", fixed_pct={"A": 70, "B": 30}, rebalance="monthly"), frame.index[0])
+        day = run.rebalances[3].day
+        at = run.member_values.index.get_loc(day)
+        before, after = run.member_values.iloc[at - 1], run.member_values.iloc[at]
+        r = frame.pct_change().fillna(0.0).iloc[at]
+        grown = np.array([before[f"A/{k}"] * (1 + r[k]) for k in ("m0", "m1", "m2")])
+        a = [k for k in before.index if k.startswith("A/")]
+        ratio_before = grown / grown.sum()
+        ratio_after = after[a].to_numpy() / after[a].to_numpy().sum()
+        np.testing.assert_allclose(ratio_after, ratio_before, rtol=0, atol=1e-12)
+        total = run.member_values.iloc[at].sum() + run.cash.iloc[at]
+        self.assertAlmostEqual(run.sub_values.iloc[at]["A"] / total, 0.7, places=12)
+
+    def test_a_sub_funds_own_rebalance_moves_money_between_its_systems_only(self):
+        frame = curves(days=400, seed=8, drifts=(0.003, -0.001, 0.002, 0.0))
+        subs = [f.SubFund("A", frame[["m0", "m1"]], f.FundRule(method="equal", rebalance="monthly")),
+                f.SubFund("B", frame[["m2", "m3"]], f.FundRule(method="equal", rebalance="never"))]
+        run = f.run_nested(f.fund_tree(subs), f.FundRule(method="equal", rebalance="never"), frame.index[0])
+        b = run.sub_values["B"].to_numpy()
+        expected = 0.25 * frame["m2"].to_numpy() / frame["m2"].iloc[0] + 0.25 * frame["m3"].to_numpy() / frame["m3"].iloc[0]
+        np.testing.assert_allclose(b, expected, rtol=1e-12)
+        self.assertTrue(run.rebalances and all(r.scope == ("A",) for r in run.rebalances))
+        for r in run.rebalances:
+            values = run.member_values.loc[r.day]
+            self.assertAlmostEqual(values["A/m0"], values["A/m1"], places=12)
+
+    def test_the_money_always_adds_up(self):
+        frame, tree = self.two(inner=("sharpe", "weekly"), fee=0.003)
+        rule = f.FundRule(method="kelly", lookback_days=90, rebalance="monthly", kelly_fraction=0.5)
+        run = f.run_nested(tree, rule, frame.index[150], deposit=0.2)
+        whole = run.member_values.sum(axis=1) + run.cash
+        np.testing.assert_allclose(whole.to_numpy(), run.value.to_numpy(), rtol=1e-12)
+        subs = run.sub_values.sum(axis=1) + run.fund_cash
+        np.testing.assert_allclose(subs.to_numpy(), run.value.to_numpy(), rtol=1e-12)
+        self.assertGreater(run.cost, 0)
+        self.assertAlmostEqual(sum(run.final_weights.values()) + run.fund_cash.iloc[-1] / run.value.iloc[-1], 1.0, places=12)
+
+    def test_a_deposit_goes_by_the_funds_split_then_by_each_sub_funds(self):
+        frame, tree = self.two()
+        rule = f.FundRule(method="fixed", fixed_pct={"A": 60, "B": 20}, rebalance="never")
+        start = frame.index[10]
+        run = f.run_nested(tree, rule, start, deposit=0.5)
+        plain = f.run_nested(tree, rule, start)
+        day = next(d for d, p in run.put_in.items() if p > 1.0)
+        at = run.member_values.index.get_loc(day)
+        extra = run.member_values.iloc[at] - plain.member_values.iloc[at] * (run.value.iloc[at - 1] / plain.value.iloc[at - 1])
+        for k in ("A/m0", "A/m1", "A/m2"):
+            self.assertAlmostEqual(extra[k], 0.5 * 0.6 / 3, places=12)
+        for k in ("B/m3", "B/m4", "B/m5"):
+            self.assertAlmostEqual(extra[k], 0.5 * 0.2 / 3, places=12)
+        self.assertAlmostEqual(run.fund_cash.iloc[at] - plain.fund_cash.iloc[at] * (run.value.iloc[at - 1] / plain.value.iloc[at - 1]), 0.5 * 0.2, places=12)
+
+    def test_the_same_system_in_two_sub_funds_keeps_two_slices(self):
+        frame = curves(days=300, seed=2)
+        subs = [f.SubFund("A", frame[["m0", "m1"]], f.FundRule()), f.SubFund("B", frame[["m0", "m2"]], f.FundRule())]
+        run = f.run_nested(f.fund_tree(subs), f.FundRule(method="equal", rebalance="never"))
+        self.assertEqual(list(run.member_values.columns), ["A/m0", "A/m1", "B/m0", "B/m2"])
+        self.assertAlmostEqual(run.member_values.iloc[0]["A/m0"], 0.25, places=12)
+        self.assertAlmostEqual(run.member_values.iloc[0]["B/m0"], 0.25, places=12)
+
+    def test_the_funds_method_judges_each_sub_fund_by_its_own_curve(self):
+        frame = curves(days=800, seed=4, drifts=(0.003, 0.002, -0.002, -0.001))
+        subs = [f.SubFund("up", frame[["m0", "m1"]], f.FundRule(rebalance="never")),
+                f.SubFund("down", frame[["m2", "m3"]], f.FundRule(rebalance="never"))]
+        tree = f.fund_tree(subs)
+        run = f.run_nested(tree, f.FundRule(method="profit", lookback_days=180, rebalance="monthly", cap_pct=100), frame.index[400])
+        self.assertEqual(run.target_weights, f.split_on(tree.alone.pct_change().fillna(0.0), len(frame) - 1,
+                                                        f.FundRule(method="profit", lookback_days=180, cap_pct=100)))
+        self.assertGreater(run.target_weights["up"], run.target_weights["down"])
+        self.assertEqual(set(run.sub_targets), {"up", "down"})
+        self.assertAlmostEqual(sum(run.sub_targets["up"].values()), 1.0, places=12)
+
+    def test_a_window_ends_where_it_is_cut(self):
+        frame, tree = self.two()
+        end = frame.index[500]
+        cut = f.run_nested(tree, f.FundRule(method="sharpe", rebalance="monthly"), frame.index[100], end=end)
+        self.assertEqual(cut.equity.index[-1], end)
+        report = f.robustness(tree.alone, f.FundRule(method="sharpe", rebalance="monthly"), f.nested_runner(tree))
+        self.assertEqual([r["lookbackDays"] for r in report["lookbacks"]], list(f.LOOKBACKS))
+
+    def test_positions_read_the_slices(self):
+        frame, tree = self.two(days=60)
+        run = f.run_nested(tree, f.FundRule(method="equal", rebalance="never"))
+        holdings = {k: pd.Series([{"BTC": 1.0}], index=[frame.index[0]]) for k in run.member_values.columns}
+        coins = f.positions_on(run, holdings, frame.index[-1])
+        self.assertAlmostEqual(coins["BTC"][0], run.value.iloc[-1], places=12)
+        self.assertEqual(len(coins["BTC"][1]), 6)
+
+    def test_a_sub_fund_off_the_calendar_is_refused(self):
+        frame = curves(days=100)
+        with self.assertRaises(ValueError):
+            f.fund_tree([f.SubFund("A", frame[["m0"]], f.FundRule()), f.SubFund("B", frame[["m1"]].iloc[5:], f.FundRule())])
+        with self.assertRaises(ValueError):
+            f.fund_tree([])
+
+
+class SubFundsThroughTheRpc(unittest.TestCase):
+    """A fund of sub-funds as the store sends it: ``subFunds`` with their systems and rules."""
+
+    def run_rpc(self, params):
+        from unittest.mock import patch
+        from rotation_lab import rpc
+        index = pd.date_range("2023-01-01", "2025-06-30", freq="D")
+        speed = {"A": 1.001, "B": 1.0005, "C": 1.0008}
+        coin = {"A": "BTC", "B": "ETH", "C": "SOL"}
+        seen = []
+
+        def member(raw, label, progress):
+            seen.append(label)
+            lo = pd.Timestamp(raw.get("startDate", "2023-01-01"))
+            hi = pd.Timestamp(raw.get("endDate", "2025-06-30"))
+            days = index[(index >= lo) & (index <= hi)]
+            return pd.Series(np.cumprod(np.full(len(days), speed[label])), index=days), pd.Series([{coin[label]: 1.0}], index=days[:1])
+
+        base = {
+            "members": [],
+            "subFunds": [
+                {"id": "s1", "name": "LCES", "members": [{"id": "a", "name": "A", "config": {}}, {"id": "b", "name": "B", "config": {}}],
+                 "rule": {"method": "equal", "rebalance": "never"}},
+                {"id": "s2", "name": "SCES", "members": [{"id": "c", "name": "C", "config": {}}, {"id": "a", "name": "A", "config": {}}],
+                 "rule": {"method": "equal", "rebalance": "monthly"}},
+            ],
+            "amount": 1000, "monthlyDeposit": 200, "rule": {"method": "equal", "rebalance": "never"},
+            "startDate": "2024-03-01", "endDate": "2025-02-28",
+        }
+        base.update(params)
+        with patch.object(rpc, "_member_curve", side_effect=member):
+            return rpc._method_fund(base), seen
+
+    def test_the_fund_reports_its_sub_funds_and_their_systems(self):
+        out, seen = self.run_rpc({})
+        fund = out["fund"]
+        self.assertEqual(seen, ["A", "B", "C", "A"])
+        self.assertEqual([m["name"] for m in fund["members"]], ["LCES", "SCES"])
+        self.assertEqual([s["name"] for s in fund["subFunds"]], ["LCES", "SCES"])
+        self.assertEqual([m["key"] for m in fund["subFunds"][1]["members"]], ["s2/c", "s2/a"])
+        self.assertAlmostEqual(sum(m["targetShare"] for m in fund["members"]), 1.0, places=12)
+        self.assertAlmostEqual(sum(s["heldDollars"] for s in fund["subFunds"]) + fund["cash"], fund["value"], places=6)
+        for sub in fund["subFunds"]:
+            self.assertAlmostEqual(sum(m["heldDollars"] for m in sub["members"]), sub["heldDollars"], places=6)
+        self.assertEqual(fund["subFunds"][1]["nextRebalance"], "2025-03-01")
+        self.assertEqual(set(out["benchmarks"]), {"LCES", "SCES"})
+        self.assertEqual(set(out["metricsBenchmarks"]), {"LCES", "SCES"})
+        self.assertEqual(out["benchmarks"]["LCES"][0], {"time": "2024-03-01", "value": 1.0})
+        btc = next(p for p in fund["positions"] if p["symbol"] == "BTC")
+        self.assertEqual(btc["heldBy"], ["A"])
+        self.assertAlmostEqual(sum(p["value"] for p in fund["positions"]), fund["value"], places=6)
+        self.assertAlmostEqual(fund["moneyCurve"][-1]["putIn"], 1000 + 200 * 11, places=6)
+        self.assertEqual(fund["correlation"]["names"], ["LCES", "SCES"])
+        self.assertTrue(all("scope" in r for r in fund["rebalances"]))
+        self.assertTrue(any(r["scope"] == ["SCES"] for r in fund["rebalances"]))
+
+    def test_an_empty_fund_or_sub_fund_is_refused_by_name(self):
+        with self.assertRaisesRegex(ValueError, "no sub-funds left"):
+            self.run_rpc({"subFunds": []})
+        with self.assertRaisesRegex(ValueError, "LCES has no systems left"):
+            self.run_rpc({"subFunds": [{"id": "s1", "name": "LCES", "members": [], "rule": {}}]})
+
+
 if __name__ == "__main__":
     unittest.main()
