@@ -183,10 +183,36 @@ function numberOrNull(text: string) {
   return text.trim() === '' || !Number.isFinite(n) ? null : n
 }
 
-watch(fundId, () => { if (fundId.value && !parent.value) void load() })
+/** A sub-fund: only whether its own Execution is still on (it became a sub-fund while it traded by itself). */
+async function loadOwn() {
+  error.value = null
+  try {
+    view.value = await invoke<View>('plugin:algo|manual_execution_get', { system_id: rowId.value })
+  } catch (e) {
+    error.value = String(e)
+  }
+}
+/** Its own Execution to Off: then its fund can trade it. */
+async function turnOff() {
+  if (!view.value) return
+  busy.value = true
+  error.value = null
+  try {
+    view.value = await invoke<View>('plugin:algo|manual_execution_save', { system_id: rowId.value, settings: { ...view.value.settings, mode: 'off' } })
+  } catch (e) {
+    error.value = String(e)
+  } finally {
+    busy.value = false
+  }
+}
+function refresh() {
+  if (!fundId.value) return
+  void (parent.value ? loadOwn() : load())
+}
+watch(fundId, refresh)
 onMounted(async () => {
   await funds.load()
-  if (fundId.value && !parent.value) void load()
+  refresh()
 })
 </script>
 
@@ -198,6 +224,16 @@ onMounted(async () => {
         {{ fund.name }} is a sub-fund of {{ parent.name }}: it trades through {{ parent.name }}, on {{ parent.name }}'s account,
         with the part {{ parent.name }}'s method gives it. It never trades by itself.
       </p>
+      <template v-if="view && view.settings.mode !== 'off'">
+        <p class="qs-fexec__bad">
+          Its own Execution is still {{ view.settings.mode === 'live' ? 'Live' : 'Paper' }}: it does not run as a sub-fund, and
+          {{ parent.name }} does not trade while it is on. Set it to Off; what it holds on its account stays there.
+        </p>
+        <div class="qs-fexec__actions qs-fexec__actions--start">
+          <button class="btn" :disabled="busy" @click="turnOff">{{ busy ? 'Saving…' : 'Set its Execution to Off' }}</button>
+        </div>
+      </template>
+      <p v-if="error" class="qs-fexec__error" role="alert">{{ error }}</p>
       <div class="qs-fexec__actions qs-fexec__actions--start">
         <NuxtLink class="btn btn-primary" :to="`/algo/manual/funds/${parent.id}/execution`">Execution of {{ parent.name }}</NuxtLink>
       </div>

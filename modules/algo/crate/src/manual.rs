@@ -1109,6 +1109,22 @@ fn sub_funds_trading_alone(conn: &Connection, groups: &[SubFundLayout]) -> Resul
     Ok(out)
 }
 
+/// Each fund of a batch record (`signal.funds`) → the slices that batch planned for it, none when the record is from
+/// before they were kept.
+fn planned_members(signal: &Value) -> BTreeMap<String, Option<Vec<String>>> {
+    signal
+        .get("funds")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|f| {
+            let id = f.get("id")?.as_str()?.to_string();
+            let members = f.get("members").and_then(Value::as_array).map(|list| list.iter().filter_map(Value::as_str).map(String::from).collect());
+            Some((id, members))
+        })
+        .collect()
+}
+
 /// The slices of the last day a fund traded (done) in this mode, as its record names them; none for a record
 /// from before they were kept.
 fn last_members(conn: &Connection, fund_owner: &str, mode: &str, before: &str) -> Result<Option<Vec<String>>, String> {
@@ -1618,7 +1634,7 @@ fn attempt_fund(app: &AppHandle<Wry>, row_id: &str, close: NaiveDate) -> Result<
     if planned_ok.is_empty() {
         return store.load_run(&day_id(row_id));
     }
-    let batch = Batch {
+    let mut batch = Batch {
         run_id: fund_exec::pool_run_id(&exchange_id, &settings.run_time, mode, &close.to_string()),
         pool: fund_exec::pool_owner(&exchange_id, &settings.run_time, mode),
         exchange_id: exchange_id.clone(),
@@ -1631,11 +1647,17 @@ fn attempt_fund(app: &AppHandle<Wry>, row_id: &str, close: NaiveDate) -> Result<
         data_fresh: true,
         prices,
         slices,
-        signal: json!({ "funds": planned_ok.iter().map(|p| json!({ "id": p.fund_id, "name": p.name })).collect::<Vec<_>>() }),
+        // Each fund's slices as planned: a resumed batch trades this first plan, so its day records name these.
+        signal: json!({ "funds": planned_ok.iter().map(|p| json!({ "id": p.fund_id, "name": p.name, "members": p.members })).collect::<Vec<_>>() }),
     };
+    // Fund → the slices the first attempt planned (none known for an attempt from before they were kept).
+    let mut traded: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
     // A batch resumed after an earlier attempt trades its first plan. A fund turned off or disarmed since then would
     // still be traded by it: the batch stops for today. A fund that joined since starts tomorrow.
     if let Some(earlier) = store.load_run(&batch.run_id)?.filter(|r| !r.status.is_final()) {
+        // It trades the first attempt's slices, so its records keep that plan's members, not today's planning's.
+        traded = planned_members(&earlier.signal);
+        batch.signal = json!({ "funds": earlier.signal.get("funds").cloned().unwrap_or_else(|| json!([])) });
         let then: BTreeSet<String> = earlier
             .signal
             .get("funds")
@@ -1716,7 +1738,14 @@ fn attempt_fund(app: &AppHandle<Wry>, row_id: &str, close: NaiveDate) -> Result<
         if !live {
             notes.push("paper: new money is not simulated; the funds' amounts are the paper account".into());
         }
-        let extra = extras.remove(&p.fund_id).unwrap_or(Value::Null);
+        let mut extra = extras.remove(&p.fund_id).unwrap_or(Value::Null);
+        if let (Some(then), Some(object)) = (traded.get(&p.fund_id), extra.as_object_mut()) {
+            match then {
+                Some(members) => object.insert("members".into(), json!(members)),
+                // Unknown: tomorrow tells joined slices by their money, as before.
+                None => object.remove("members"),
+            };
+        }
         let record = fund_exec::day_record(&day_id(&p.row_id), &owner(&p.row_id), &p.book_id, &batch, &outcome, extra, notes);
         store.save_run(&record)?;
         // Every slice's target of the day under its own owner: a portfolio system reads its last target from
@@ -2505,6 +2534,21 @@ pub(crate) async fn manual_execution_coverage(system_id: String, exchange_id: St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_resumed_batch_names_the_slices_its_first_plan_traded() {
+        let signal = json!({ "funds": [
+            { "id": "f", "name": "F", "members": ["a", "b"] },
+            { "id": "p", "name": "P", "members": ["A/a", "B/c"] },
+            { "id": "old", "name": "Old" },
+        ], "slices": [] });
+        let planned = planned_members(&signal);
+        assert_eq!(planned["f"], Some(vec!["a".to_string(), "b".to_string()]));
+        assert_eq!(planned["p"], Some(vec!["A/a".to_string(), "B/c".to_string()]));
+        // A first attempt from before the members were kept: unknown, not empty.
+        assert_eq!(planned["old"], None);
+        assert!(planned_members(&json!({})).is_empty());
+    }
 
     #[test]
     fn a_late_run_time_keeps_its_window_past_midnight() {

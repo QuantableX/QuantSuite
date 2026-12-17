@@ -369,15 +369,25 @@ pub fn plan_fund(
         None
     };
     if let Some(wants) = wants {
-        for m in books.keys().cloned().collect::<Vec<_>>() {
-            let have = values.get(&m).copied().unwrap_or(0.0);
-            let want = wants.get(&m).copied().unwrap_or(have);
-            let Some(h) = books.get_mut(&m) else { continue };
-            if (want - have).abs() >= MIN_MOVE {
+        let moves: Vec<(String, f64)> = books
+            .keys()
+            .map(|m| {
+                let have = values.get(m).copied().unwrap_or(0.0);
+                (m.clone(), wants.get(m).copied().unwrap_or(have) - have)
+            })
+            .collect();
+        // Moves that are all under MIN_MOVE are rounding: nothing moves. Once one book really moves, every book moves
+        // to its share, the small ones too: skipped small moves do not cancel out (a sub-fund that keeps its mix moves
+        // all its books the same way), and the books must always add up to what the account holds.
+        if moves.iter().any(|(_, d)| d.abs() >= MIN_MOVE) {
+            for (m, d) in moves.into_iter().filter(|(_, d)| d.abs() > 1e-9) {
+                let Some(h) = books.get_mut(&m) else { continue };
                 // Cash moves in the books; the batch sells and buys what that changes.
-                add_to(h, quote, want - have);
-                values.insert(m.clone(), want);
-                notes.push(format!("{m}: {:+.2} {quote} to its share (rebalance)", want - have));
+                add_to(h, quote, d);
+                *values.entry(m.clone()).or_default() += d;
+                if d.abs() >= MIN_MOVE {
+                    notes.push(format!("{m}: {d:+.2} {quote} to its share (rebalance)"));
+                }
             }
         }
     }
@@ -1088,6 +1098,47 @@ mod tests {
             assert!(slice.wanted.is_empty(), "{gone} keeps {:?}", slice.wanted);
             assert!(worth(&plan, gone).abs() < 1e-9);
         }
+    }
+
+    #[test]
+    fn small_moves_go_with_the_big_ones_so_the_books_still_add_up() {
+        // A: 250.80 in SOL (a) + 250.80 in ETH (b); B: 498.40 in SOL (c). The fund splits 50/50, neither sub-fund
+        // rebalances: A's books each give 0.80 (under MIN_MOVE), B's gets 1.60. All three move, or none would add up.
+        let books: BTreeMap<String, Holdings> = [
+            ("A/a".to_string(), h(&[("SOL", 1.254)])),
+            ("A/b".to_string(), h(&[("ETH", 0.0627)])),
+            ("B/c".to_string(), h(&[("SOL", 2.492)])),
+        ]
+        .into_iter()
+        .collect();
+        let input = nested(
+            true,
+            vec![group("A", &[("A/a", 0.5), ("A/b", 0.5)], false), group("B", &[("B/c", 1.0)], false)],
+            &[("A/a", "SOL"), ("A/b", "ETH"), ("B/c", "SOL")],
+            &[("A", 0.5), ("B", 0.5)],
+        );
+        let (plan, _) = plan_fund(&books, &input, &prices(), "USDT").unwrap();
+        let total: f64 = plan.iter().map(|s| book_value(&s.before, &prices(), "USDT", &mut Vec::new())).sum();
+        assert!((total - 1000.0).abs() < 1e-9, "the books hold {total}");
+        assert!((worth(&plan, "fund:f:A/a") - 250.0).abs() < 1e-9);
+        assert!((worth(&plan, "fund:f:A/b") - 250.0).abs() < 1e-9);
+        assert!((worth(&plan, "fund:f:B/c") - 500.0).abs() < 1e-9);
+        // A fund of systems too: two members just under MIN_MOVE, one over.
+        let books: BTreeMap<String, Holdings> =
+            [("a".to_string(), h(&[("SOL", 1.004)])), ("b".to_string(), h(&[("SOL", 1.004)])), ("c".to_string(), h(&[("SOL", 0.992)]))].into_iter().collect();
+        let mut flat = nested(true, Vec::new(), &[("a", "SOL"), ("b", "SOL"), ("c", "SOL")], &[("a", 1.0 / 3.0), ("b", 1.0 / 3.0), ("c", 1.0 / 3.0)]);
+        flat.capital = 0.0;
+        let (plan, _) = plan_fund(&books, &flat, &prices(), "USDT").unwrap();
+        let total: f64 = plan.iter().map(|s| book_value(&s.before, &prices(), "USDT", &mut Vec::new())).sum();
+        assert!((total - 600.0).abs() < 1e-9, "the books hold {total}");
+        for m in ["a", "b", "c"] {
+            assert!((worth(&plan, &format!("fund:f:{m}")) - 200.0).abs() < 1e-9);
+        }
+        // Only rounding everywhere: nothing moves.
+        let books: BTreeMap<String, Holdings> = [("a".to_string(), h(&[("SOL", 1.001)])), ("b".to_string(), h(&[("SOL", 0.999)]))].into_iter().collect();
+        let even = nested(true, Vec::new(), &[("a", "SOL"), ("b", "SOL")], &[("a", 0.5), ("b", 0.5)]);
+        let (plan, _) = plan_fund(&books, &even, &prices(), "USDT").unwrap();
+        assert_eq!(plan.iter().find(|s| s.owner == "fund:f:a").unwrap().before, h(&[("SOL", 1.001)]));
     }
 
     #[test]
