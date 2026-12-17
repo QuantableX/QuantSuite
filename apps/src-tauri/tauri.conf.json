@@ -88,6 +88,7 @@
       "../../sidecars/python/rotation_lab/data/ranking/registry.py": "sidecars/python/rotation_lab/data/ranking/registry.py",
       "../../sidecars/python/rotation_lab/data/stablecoins.py": "sidecars/python/rotation_lab/data/stablecoins.py",
       "../../sidecars/python/rotation_lab/main.py": "sidecars/python/rotation_lab/main.py",
+      "../../sidecars/python/rotation_lab/result_cache.py": "sidecars/python/rotation_lab/result_cache.py",
       "../../sidecars/python/rotation_lab/rpc.py": "sidecars/python/rotation_lab/rpc.py",
       "../../sidecars/python/smithery/__init__.py": "sidecars/python/smithery/__init__.py",
       "../../sidecars/python/smithery/backtest.py": "sidecars/python/smithery/backtest.py",
