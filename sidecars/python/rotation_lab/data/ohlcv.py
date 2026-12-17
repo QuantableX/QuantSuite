@@ -89,6 +89,15 @@ _DAY_MS = 24 * 60 * 60 * 1000
 _PATH_SPAN_KEY = "path_span:{tf}:{market}"
 _PATH_SETTLE_DAYS = 3
 
+# A coin's candles the exchanges were asked for and did not have although they had closed (a coin no venue
+# lists, a delisted coin's newest days), JSON [first, last, closed]: bar opens (a day's midnight for daily
+# candles), ``closed`` the newest candle that had been closed for _ASKED_GRACE when they were asked. Until a
+# newer candle closes, nothing in [first, last] is asked again; a candle closed less than _ASKED_GRACE ago is
+# always asked (a venue may still be publishing it). Before 2026-12-17 such young candles were asked on every
+# run: a coin no venue lists (INNBCL) walked the whole exchange chain, 19 s of every LCES backtest.
+_ASKED_KEY = "ohlcv_asked_v1:{key}:{tf}"
+_ASKED_GRACE = dt.timedelta(minutes=15)
+
 
 # USD-ish quote currencies, best first. Used as a preference ranking, not a
 # filter on how a venue happens to spell its market ids.
@@ -335,6 +344,9 @@ class OhlcvFetcher:
         # Requests that failed (network, rate limit, an exchange that did not load): a load with a failure
         # notes no absent days, so the next run asks again.
         self._fetch_errors = 0
+        # Daily candles inside a requested window that a venue had but had not closed yet (a venue whose day
+        # ends at 16:00 UTC): such a day is not noted as asked (_ASKED_KEY), it is asked again after its close.
+        self._open_candles = 0
         self._markets_failed: set[str] = set()
         self._market_index_cache: dict[tuple[str, bool], dict[str, dict[str, str]]] = {}
         self._renames: dict[str, set[str]] | None = None
@@ -377,8 +389,19 @@ class OhlcvFetcher:
             return OhlcvSeries(ref, _bars_to_frame([]))
         cached = self.cache.get_ohlcv_intraday_range(ref.cache_key, timeframe, first, last_open.to_pydatetime())
         expected = set(pd.date_range(first, last_open, freq=freq))
-        if expected - {pd.Timestamp(b.ts) for b in cached}:
-            bars = self._fetch_ccxt_intraday_one(exchange, pair, ref, start, end, timeframe, strict=True)
+        missing = expected - {pd.Timestamp(b.ts) for b in cached}
+        if missing:
+            bars = None
+            newest = max(b.ts for b in cached) if cached else None
+            if newest is not None and min(missing) > pd.Timestamp(newest):
+                # Only bars after the newest saved one are missing: the venue is asked for just those. Before
+                # 2026-12-17 every newly closed bar re-downloaded the whole window.
+                tail = [b for b in self._fetch_ccxt_intraday_one(exchange, pair, ref, newest.date(), end, timeframe,
+                                                                strict=True) if b.ts > newest]
+                if missing <= {pd.Timestamp(b.ts) for b in tail}:
+                    bars = tail
+            if bars is None:
+                bars = self._fetch_ccxt_intraday_one(exchange, pair, ref, start, end, timeframe, strict=True)
             # This path never substitutes a quote, exchange, or CoinGecko data.
             self.cache.upsert_ohlcv_intraday(bars)
             cached = self.cache.get_ohlcv_intraday_range(ref.cache_key, timeframe, first, last_open.to_pydatetime())
@@ -407,12 +430,19 @@ class OhlcvFetcher:
         missing = expected_days - settled_days
         if missing:
             missing -= self._absent_days(key)
+        if missing and self._asked_lately(key, timeframe, _midnight(min(missing)), _midnight(max(missing))):
+            missing = set()
         if missing and not self._skip_fetch(key, missing, settled_days, end):
-            errors = self._fetch_errors
-            self._populate(ref, start, end)
+            errors, open_candles = self._fetch_errors, self._open_candles
+            # Only days after the newest saved one missing (a new day since the last run): a top-up.
+            tail = missing if settled_days and min(missing) > max(settled_days) else None
+            self._populate(ref, start, end, tail=tail)
             cached_rows = self.cache.get_ohlcv_range(key, start, end)
             if self._fetch_errors == errors and not self._markets_failed and not self._id_resolver.failed:
-                self._note_absent(key, missing - {r.day for r in cached_rows})
+                left = missing - {r.day for r in cached_rows}
+                self._note_absent(key, left)
+                if left and self._open_candles == open_candles:
+                    self._note_asked(key, timeframe, _midnight(min(left)), _midnight(max(left)))
 
         df = _rows_to_frame(cached_rows)
         return OhlcvSeries(coin_ref=ref, frame=df)
@@ -607,6 +637,34 @@ class OhlcvFetcher:
             return False
         return all(d < floor for d in missing)
 
+    def _graced_close(self, tf: str) -> dt.datetime:
+        """Open (naive UTC) of the newest ``tf`` candle that has been closed for at least ``_ASKED_GRACE``."""
+        moment = pd.Timestamp(utc_now().replace(tzinfo=None) - _ASKED_GRACE)
+        return (moment.floor("D" if tf == "1d" else tf) - pd.Timedelta(milliseconds=_TF_MS[tf])).to_pydatetime()
+
+    def _asked_lately(self, key: str, tf: str, first: dt.datetime, last: dt.datetime) -> bool:
+        """Whether the candles ``first``..``last`` were asked for and not delivered since the newest candle
+        that is past its grace closed (``_ASKED_KEY``)."""
+        try:
+            lo, hi, closed = json.loads(self.cache.get_meta(_ASKED_KEY.format(key=key, tf=tf)) or "null")
+            return (dt.datetime.fromisoformat(closed) == self._graced_close(tf)
+                    and dt.datetime.fromisoformat(lo) <= first and dt.datetime.fromisoformat(hi) >= last)
+        except (TypeError, ValueError):
+            return False
+
+    def _note_asked(self, key: str, tf: str, first: dt.datetime, last: dt.datetime) -> None:
+        """Note the candles ``first``..``last`` (asked for, not delivered, no request failed) as asked, up to the
+        newest one past its grace: a candle that closed only moments ago is asked again."""
+        closed = self._graced_close(tf)
+        last = min(last, closed)
+        if last < first:
+            return
+        try:
+            self.cache.set_meta(_ASKED_KEY.format(key=key, tf=tf),
+                                json.dumps([first.isoformat(), last.isoformat(), closed.isoformat()]))
+        except Exception as exc:  # noqa: BLE001 - a read-only cache (a frozen research set) keeps no note
+            log.info("Asked candles of %s not noted: %s", key, exc)
+
     def _note_history_floor(self, key: str, requested_start: dt.date, first_day: dt.date) -> None:
         """Record that an exchange has nothing before ``first_day``.
 
@@ -634,6 +692,7 @@ class OhlcvFetcher:
         ref: CoinRef,
         start: dt.date,
         end: dt.date,
+        tail: set[dt.date] | None = None,
     ) -> None:
         # A coin keeps the exchange its saved candles came from: new days come
         # from that venue first, the chain only fills days it does not have,
@@ -642,6 +701,16 @@ class OhlcvFetcher:
         # whenever a run asked for a longer warm-up.
         rows: list[OhlcvRow] = []
         pinned = self._pinned_pair(coin_key_for(ref))
+        if pinned and tail:
+            # ``tail``: the missing days, all after the newest saved one. That venue is asked for just those;
+            # when it delivers every one, they are the candles the whole window below would have saved (its
+            # days win over the chain's). Before 2026-12-17 one new day re-downloaded every coin's whole
+            # window, mostly from every exchange in the chain: 1,872 requests, 9 of a backtest's 9.4 minutes.
+            rows = self._fetch_ccxt_one(*pinned, ref, min(tail), end)
+            if tail <= {r.day for r in rows}:
+                self.cache.insert_missing_ohlcv(rows)
+                return
+            rows = []
         if pinned:
             rows = self._fetch_ccxt_one(*pinned, ref, start, end)
         if not self._spans(rows, start, end):
@@ -736,6 +805,8 @@ class OhlcvFetcher:
             or lo > want_lo
             or hi < end_dt
         )
+        # The newest saved bar when only the bars after it are missing (bars closed since the last run).
+        tail_from: dt.datetime | None = None
         if not needs_fetch:
             # Spanning is not the same as covering: fetching Jan-Feb and
             # then May-Jun leaves coverage Jan-Jun with a hole in the
@@ -743,30 +814,67 @@ class OhlcvFetcher:
             # of the window the cache claims, and refetch if any are gone,
             # unless the exchanges were already asked for them lately
             # (their own holes); the recent days are always asked again.
-            inner_lo = max(lo, start_dt)
-            inner_hi = min(hi, end_dt)
-            needs_fetch = self._missing_bars(key, tf, inner_lo, inner_hi, bar_ms)
-            if needs_fetch:
-                recent = (utc_now().replace(tzinfo=None) - dt.timedelta(days=_ABSENT_MIN_AGE)).replace(minute=0, second=0, microsecond=0)
-                if recent > inner_lo and self._intraday_asked(key, tf, inner_lo, min(recent, inner_hi)):
-                    needs_fetch = recent <= inner_hi and self._missing_bars(key, tf, recent, inner_hi, bar_ms)
+            needs_fetch = self._holes_to_ask(key, tf, max(lo, start_dt), min(hi, end_dt), bar_ms)
+        elif lo is not None and hi is not None and lo <= want_lo <= hi < end_dt \
+                and not self._holes_to_ask(key, tf, max(lo, start_dt), hi, bar_ms):
+            tail_from = hi
+        # The newest bars (or all of a coin no venue lists) asked for since the newest bar past its grace closed.
+        if needs_fetch and lo is None and self._asked_lately(key, tf, start_dt, end_dt):
+            needs_fetch = False
+        if needs_fetch and tail_from is not None and self._asked_lately(key, tf, tail_from + bar_delta, end_dt):
+            needs_fetch = False
         if needs_fetch:
             errors = self._fetch_errors
-            try:
-                bars = self._fetch_ccxt_intraday(ref, start, end, tf)
-            except Exception as exc:  # noqa: BLE001
-                log.warning("CCXT intraday fetch failed for %s (%s): %s", ref.symbol, tf, exc)
-                self._fetch_errors += 1
-                bars = []
-            if bars:
-                self.cache.upsert_ohlcv_intraday(bars)
-            if self._fetch_errors == errors and not self._markets_failed:
+            if tail_from is None or not self._top_up_intraday(ref, key, tf, tail_from, end, end_dt):
+                try:
+                    bars = self._fetch_ccxt_intraday(ref, start, end, tf)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("CCXT intraday fetch failed for %s (%s): %s", ref.symbol, tf, exc)
+                    self._fetch_errors += 1
+                    bars = []
                 if bars:
-                    self._note_intraday_floor(key, tf, start_dt, min(b.ts for b in bars))
-                self._note_intraday_asked(key, tf, start_dt, end_dt)
+                    self.cache.upsert_ohlcv_intraday(bars)
+                if self._fetch_errors == errors and not self._markets_failed:
+                    if bars:
+                        self._note_intraday_floor(key, tf, start_dt, min(b.ts for b in bars))
+                    self._note_intraday_asked(key, tf, start_dt, end_dt)
+            if self._fetch_errors == errors and not self._markets_failed:
+                lo, hi = self.cache.intraday_coverage(key, tf)
+                if hi is None:
+                    self._note_asked(key, tf, start_dt, end_dt)
+                elif hi < end_dt:
+                    self._note_asked(key, tf, max(hi + bar_delta, start_dt), end_dt)
 
         cached = self.cache.get_ohlcv_intraday_range(key, tf, start_dt, end_dt)
         return OhlcvSeries(coin_ref=ref, frame=_bars_to_frame(cached))
+
+    def _holes_to_ask(self, key: str, tf: str, inner_lo: dt.datetime, inner_hi: dt.datetime, bar_ms: int) -> bool:
+        """Whether bars are missing from ``inner_lo``..``inner_hi`` that the exchanges should be asked for: older
+        holes they were already asked for lately are their own; the recent days are always asked again."""
+        needs_fetch = self._missing_bars(key, tf, inner_lo, inner_hi, bar_ms)
+        if needs_fetch:
+            recent = (utc_now().replace(tzinfo=None) - dt.timedelta(days=_ABSENT_MIN_AGE)).replace(minute=0, second=0, microsecond=0)
+            if recent > inner_lo and self._intraday_asked(key, tf, inner_lo, min(recent, inner_hi)):
+                needs_fetch = recent <= inner_hi and self._missing_bars(key, tf, recent, inner_hi, bar_ms)
+        return needs_fetch
+
+    def _top_up_intraday(self, ref: CoinRef, key: str, tf: str, newest: dt.datetime, end: dt.date,
+                         end_dt: dt.datetime) -> bool:
+        """Save the bars after ``newest`` from the venue pair of the newest saved bar; True when it delivered every
+        bar up to ``end_dt`` (otherwise nothing is saved and the whole window is fetched as before). A coin's
+        newest bars thus come from the venue its history came from, as its daily candles do. Before 2026-12-17
+        every newly closed bar re-downloaded the whole window from the exchange chain."""
+        saved = self.cache.get_ohlcv_intraday_range(key, tf, newest, newest)
+        market = market_of(saved[0].source) if saved else None
+        if not market:
+            return False
+        bars = [b for b in self._fetch_ccxt_intraday_one(market[0], market[1], ref, newest.date(), end, tf)
+                if newest < b.ts <= end_dt]
+        bar = dt.timedelta(milliseconds=_TF_MS[tf])
+        if len({b.ts for b in bars}) < (end_dt - newest) // bar:
+            return False
+        self.cache.upsert_ohlcv_intraday(bars)
+        return True
 
     def _missing_bars(self, key: str, tf: str, lo: dt.datetime, hi: dt.datetime, bar_ms: int) -> bool:
         """Whether the cache lacks any bar from ``lo`` to ``hi``."""
@@ -1139,6 +1247,7 @@ class OhlcvFetcher:
                 # Check the actual exchange bar open BEFORE reducing it to
                 # a date: some daily venues start at 16:00 UTC, not 00:00.
                 if ts_ms + 24 * 60 * 60 * 1000 > confirmed_ms:
+                    self._open_candles += 1
                     continue
                 day = dt.datetime.utcfromtimestamp(ts_ms / 1000).date()
                 out.append(
@@ -1327,6 +1436,12 @@ class OhlcvFetcher:
 
 
 # ------------------------------ helpers --------------------------------- #
+
+
+def _midnight(day: dt.date) -> dt.datetime:
+    """The open of a daily candle (naive UTC)."""
+
+    return dt.datetime.combine(day, dt.time.min)
 
 
 def _business_days_between(start: dt.date, end: dt.date) -> list[dt.date]:
