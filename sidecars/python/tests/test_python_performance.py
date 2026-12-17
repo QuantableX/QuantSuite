@@ -138,16 +138,24 @@ class PoolTests(unittest.TestCase):
         self.assertTrue(all(r[2] == [(1,), (2,), (3,), (4,)] for r in results))
 
     def test_parallel_engine_equals_serial_including_skipped_indicators(self):
+        # Since 2026-11-11 (6a851754) the batch prefills every compared pair's votes, so the process pool only
+        # runs with the batch off; and the run's notes name where the series ran ("process pool" or not, the
+        # device line), which is the one thing allowed to differ (card cae2977a, 2026-12-17).
         data = fixture(7_000, ('ema_cross', 'dc', 'bvc'))
-        with patch.dict(os.environ, ROTATION_LAB_WORKERS='1'):
+        with patch.dict(os.environ, ROTATION_LAB_WORKERS='1', SMITHERY_BATCH='0'):
             serial = run(engine, data)
-        with patch.dict(os.environ, ROTATION_LAB_WORKERS='2'), \
+        with patch.dict(os.environ, ROTATION_LAB_WORKERS='2', SMITHERY_BATCH='0'), \
              patch.object(engine, '_PARALLEL_MIN_SECONDS', 0), \
              patch.object(parallel, 'pmap', wraps=parallel.pmap) as mapped:
             actual = run(engine, data)
         self.assertTrue(mapped.called)
         self.assertGreater(parallel._POOL_WORKERS, 1)
-        assert_equal(actual, serial)
+        device = [n for n in actual.notes if n.startswith('Indicator series:')]
+        self.assertEqual(len(device), 1)
+        self.assertIn('process pool', device[0])
+        self.assertNotIn('process pool', next(n for n in serial.notes if n.startswith('Indicator series:')))
+        assert_equal(replace(actual, notes=[n for n in actual.notes if n not in device]),
+                     replace(serial, notes=[n for n in serial.notes if not n.startswith('Indicator series:')]))
         self.assertEqual([s['key'] for s in actual.skipped_strategies], ['bvc'])
 
     @unittest.skipUnless(os.name == 'nt', 'Windows parent-termination regression')
