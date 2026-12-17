@@ -1584,7 +1584,7 @@ pub mod signals {
             .ok_or_else(|| format!("Unknown fund {fund_id}."))
     }
 
-    /// `(id, name, members)` of every saved fund.
+    /// `(id, name, systems)` of every saved fund. A fund of sub-funds lists every system of its sub-funds, once.
     pub fn funds(app: &AppHandle<Wry>) -> Vec<(String, String, Vec<String>)> {
         let Some(store) = app.try_state::<Store>() else { return Vec::new() };
         let Ok(data) = store.data.lock() else { return Vec::new() };
@@ -1592,10 +1592,48 @@ pub mod signals {
             .iter()
             .map(|f| {
                 let text = |k: &str| f.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
-                let members = f.get("members").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(String::from).collect();
-                (text("id"), text("name"), members)
+                (text("id"), text("name"), systems_of(&data.funds, f))
             })
             .collect()
+    }
+
+    /// The systems a fund holds: its own, or every system of its sub-funds (once each, in order).
+    fn systems_of(funds: &[Value], fund: &Value) -> Vec<String> {
+        if !crate::funds::holds_sub_funds(fund) {
+            return crate::funds::members_of(fund);
+        }
+        let mut out: Vec<String> = Vec::new();
+        for sub in crate::funds::sub_fund_ids(fund) {
+            for system in funds.iter().filter(|f| crate::funds::id_of(f) == Some(sub.as_str())).flat_map(crate::funds::members_of) {
+                if !out.contains(&system) {
+                    out.push(system);
+                }
+            }
+        }
+        out
+    }
+
+    /// The saved sub-funds of a fund, in its order (a deleted one is left out). None for a fund of systems.
+    pub fn sub_funds(app: &AppHandle<Wry>, fund_id: &str) -> Result<Vec<Value>, String> {
+        let store = app.try_state::<Store>().ok_or("QuantSystems is not loaded")?;
+        let data = store.data.lock().map_err(|e| format!("Lock funds: {e}"))?;
+        let fund = data.funds.iter().find(|f| crate::funds::id_of(f) == Some(fund_id)).ok_or_else(|| format!("Unknown fund {fund_id}."))?;
+        Ok(crate::funds::sub_fund_ids(fund)
+            .iter()
+            .filter_map(|id| data.funds.iter().find(|f| crate::funds::id_of(f) == Some(id.as_str())).cloned())
+            .collect())
+    }
+
+    /// Whether a fund runs as a fund of sub-funds (it holds them, or lost them all since).
+    pub fn holds_sub_funds(fund: &Value) -> bool {
+        crate::funds::holds_sub_funds(fund)
+    }
+
+    /// The fund that holds `fund_id` as a sub-fund, if one does.
+    pub fn parent_fund(app: &AppHandle<Wry>, fund_id: &str) -> Option<Value> {
+        let store = app.try_state::<Store>()?;
+        let data = store.data.lock().ok()?;
+        crate::funds::parent_of(&data.funds, fund_id).cloned()
     }
 
     /// The fund's live evaluation through today: its members' curves and the
