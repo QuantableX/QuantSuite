@@ -6,6 +6,8 @@
  * a rebalance day money moves between the slices, and new cash on the
  * account is split like the method splits that day. The settings and runs
  * are the systems' own (QuantAlgo's manual execution), under `fund:<id>`.
+ * A fund of sub-funds trades its sub-funds' systems the same way; a sub-fund
+ * never trades by itself (card dbad98d5): its page points to its fund.
  */
 definePageMeta({ layout: 'systems', path: '/algo/manual/funds/:id/execution' })
 
@@ -40,7 +42,11 @@ interface Slice { member: string; before: number; after: number; holds: Record<s
 interface Run {
   id: string; status: string; mode: string; close_date: string | null; fees: number; cost: number
   errors: string[]; notes: string[]
-  signal: { slices?: Slice[]; splitDay?: boolean; deposit?: number; poolRunId?: string; batch?: { funds?: { id: string; name: string }[] } }
+  signal: {
+    slices?: Slice[]; splitDay?: boolean; deposit?: number; poolRunId?: string; batch?: { funds?: { id: string; name: string }[] }
+    /** A fund of sub-funds: what each slice is called ("sub-fund · system"), and the sub-funds that split that day. */
+    labels?: Record<string, string>; subFunds?: { id: string; name: string; splitDay: boolean }[]
+  }
 }
 interface RunView { run: Run; orders: Order[] }
 
@@ -49,6 +55,9 @@ const funds = useFundsStore()
 const systems = useSystemsStore()
 const fund = computed(() => funds.byId(fundId.value))
 const rowId = computed(() => `fund:${fundId.value}`)
+/** A sub-fund trades through its fund only. */
+const parent = computed(() => funds.parentOf(fundId.value))
+const ofSubFunds = computed(() => funds.holdsSubFunds(fund.value))
 
 const view = ref<View | null>(null)
 const form = ref<Settings | null>(null)
@@ -69,7 +78,27 @@ const status = computed(() => {
   if (v.settings.mode === 'paper') return { label: 'Paper', tone: 'ok' }
   return v.armed ? { label: 'Live · armed', tone: 'live' } : { label: 'Live · not armed', tone: 'warn' }
 })
-const systemName = (id: string) => systems.byId(id)?.name ?? (id === 'cash' ? 'Fund cash' : id)
+/** A slice's name: its system, or in a fund of sub-funds "sub-fund · system" (a sub-fund's own cash too). */
+function sliceName(run: Run, member: string) {
+  const label = run.signal.labels?.[member]
+  if (label) return label
+  if (member === 'cash') return 'Fund cash'
+  const [sub, system] = member.includes('/') ? member.split('/', 2) as [string, string] : [null, member]
+  const subName = sub ? (run.signal.subFunds?.find(s => s.id === sub)?.name ?? funds.byId(sub)?.name ?? sub) : null
+  const name = system === 'cash' ? 'cash' : systems.byId(system)?.name ?? system
+  return subName ? `${subName} · ${name}` : name
+}
+/** What the fund trades and how, as whole sentences in one string. */
+const settingsHint = computed(() => [
+  ofSubFunds.value
+    ? 'The fund trades its sub-funds\' systems on one account (best a sub-account of its own). Each system keeps its own slice in its sub-fund (the same system in two sub-funds has two) and trades what it trades in the backtest. On the fund\'s rebalance day money moves between the sub-funds, each keeping its own mix; on a sub-fund\'s own rebalance day it moves between that sub-fund\'s systems. A sub-fund or a system that trades on its own cannot be in a trading fund.'
+    : 'The fund trades its systems on one account (best a sub-account of its own). Each system keeps its own slice and trades what it trades in the backtest. A system that trades on its own cannot be in a trading fund.',
+  'Funds on the same account with the same run time and mode trade together: what cancels out between their systems (one SOL to cash, another cash to SOL) changes hands in the books and never reaches the exchange.',
+].join(' '))
+/** The sub-funds that moved money between their own systems on a day. */
+function subSplits(r: Run) {
+  return (r.signal.subFunds ?? []).filter(s => s.splitDay).map(s => s.name)
+}
 
 function utc(iso: string | null) {
   return iso ? `${iso.slice(0, 10)} ${iso.slice(11, 16)} UTC` : '—'
@@ -154,15 +183,27 @@ function numberOrNull(text: string) {
   return text.trim() === '' || !Number.isFinite(n) ? null : n
 }
 
-watch(fundId, () => { if (fundId.value) void load() })
-onMounted(() => {
-  void funds.load()
-  if (fundId.value) void load()
+watch(fundId, () => { if (fundId.value && !parent.value) void load() })
+onMounted(async () => {
+  await funds.load()
+  if (fundId.value && !parent.value) void load()
 })
 </script>
 
 <template>
-  <div v-if="fund" class="qs-fexec">
+  <div v-if="fund && parent" class="qs-fexec">
+    <header class="qs-fexec__head"><h1 class="qs-fexec__title">Execution</h1></header>
+    <section class="card qs-fexec__card qs-fexec__sub">
+      <p class="qs-fexec__hint">
+        {{ fund.name }} is a sub-fund of {{ parent.name }}: it trades through {{ parent.name }}, on {{ parent.name }}'s account,
+        with the part {{ parent.name }}'s method gives it. It never trades by itself.
+      </p>
+      <div class="qs-fexec__actions qs-fexec__actions--start">
+        <NuxtLink class="btn btn-primary" :to="`/algo/manual/funds/${parent.id}/execution`">Execution of {{ parent.name }}</NuxtLink>
+      </div>
+    </section>
+  </div>
+  <div v-else-if="fund" class="qs-fexec">
     <header class="qs-fexec__head">
       <h1 class="qs-fexec__title">Execution</h1>
       <span class="qs-fexec__pill" :class="`qs-fexec__pill--${status.tone}`">{{ status.label }}</span>
@@ -173,12 +214,7 @@ onMounted(() => {
     <div class="qs-fexec__grid">
       <section v-if="form" class="card qs-fexec__card">
         <h2 class="qs-fexec__section">Settings</h2>
-        <p class="qs-fexec__hint">
-          The fund trades its systems on one account (best a sub-account of its own). Each system keeps its own slice
-          and trades what it trades in the backtest. A system that trades on its own cannot be in a trading fund.
-          Funds on the same account with the same run time and mode trade together: what cancels out between their
-          systems (one SOL to cash, another cash to SOL) changes hands in the books and never reaches the exchange.
-        </p>
+        <p class="qs-fexec__hint">{{ settingsHint }}</p>
         <div class="qs-fexec__fields">
           <label><span class="label">Mode</span>
             <select v-model="form.mode" class="select">
@@ -207,7 +243,7 @@ onMounted(() => {
           </template>
         </div>
         <p class="qs-fexec__hint">
-          Capital: the fund's amount, {{ money(fund.amount) }}, split by its method on the first run; it must be free on
+          Capital: the fund's amount, {{ money(fund.amount) }}, split by its method on the first run{{ ofSubFunds ? ', then by each sub-fund\'s' : '' }}; it must be free on
           the account. Live: cash that arrives later counts as a deposit and is split the same way, so keep only the
           funds' money on this account (a system trading on its own there switches deposit detection off). If the
           account ever holds less than the funds' books, nothing trades until that is cleared up.
@@ -219,7 +255,7 @@ onMounted(() => {
         <template v-if="view?.settings.mode === 'live'">
           <h2 class="qs-fexec__section">Arm Live</h2>
           <p class="qs-fexec__hint">Armed, the fund places real orders from its next run. It needs a completed paper run first ({{ view.paper_runs_done }} so far).</p>
-          <label class="qs-check"><input v-model="ack" type="checkbox"> I know a system in this fund is not robust</label>
+          <label class="qs-check"><input v-model="ack" type="checkbox"> I know a system in this fund{{ ofSubFunds ? ' (in one of its sub-funds)' : '' }} is not robust</label>
           <ul v-if="checks.length" class="qs-fexec__checks">
             <li v-for="c in checks" :key="c.name" :class="c.ok ? 'qs-fexec__ok' : 'qs-fexec__bad'">{{ c.ok ? '✓' : '✗' }} {{ c.name }}: {{ c.detail }}</li>
           </ul>
@@ -243,16 +279,17 @@ onMounted(() => {
               <span class="qs-fexec__status" :class="`qs-fexec__status--${r.run.status}`">{{ r.run.status.replace('_', ' ') }}</span>
               <span>{{ r.run.mode }}</span>
               <span v-if="r.run.signal.splitDay" class="pill">split day</span>
+              <span v-else-if="subSplits(r.run).length" class="pill">{{ subSplits(r.run).join(', ') }} split</span>
               <span v-if="(r.run.signal.deposit ?? 0) >= 1" class="pill">deposit {{ money(r.run.signal.deposit ?? 0) }}</span>
               <span class="qs-fexec__spacer" />
               <span class="mono">fees {{ money(r.run.fees) }}</span>
             </button>
             <div v-if="openRun === r.run.id" class="qs-fexec__detail">
               <table class="qs-fexec__table">
-                <thead><tr><th>System</th><th class="num">Before</th><th class="num">After</th><th>Holds</th></tr></thead>
+                <thead><tr><th>{{ r.run.signal.labels ? 'Sub-fund · system' : 'System' }}</th><th class="num">Before</th><th class="num">After</th><th>Holds</th></tr></thead>
                 <tbody>
                   <tr v-for="s in r.run.signal.slices ?? []" :key="s.member">
-                    <td>{{ systemName(s.member) }}</td>
+                    <td>{{ sliceName(r.run, s.member) }}</td>
                     <td class="num mono">{{ money(s.before) }}</td>
                     <td class="num mono">{{ money(s.after) }}</td>
                     <td class="mono">{{ holds(s.holds) }}</td>
@@ -300,6 +337,8 @@ onMounted(() => {
 .qs-fexec__fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--qss-gap-tight) var(--qss-gap); }
 .qs-fexec__fields label { display: flex; flex-direction: column; min-width: 0; }
 .qs-fexec__actions { display: flex; justify-content: flex-end; gap: var(--qss-gap-tight); }
+.qs-fexec__actions--start { justify-content: flex-start; }
+.qs-fexec__sub { flex: 0 0 auto; max-width: 720px; }
 .qs-fexec__checks { margin: 0; padding: 0; list-style: none; font-size: 12px; display: flex; flex-direction: column; gap: 2px; }
 .qs-fexec__ok { color: var(--qs-success); }
 .qs-fexec__bad { margin: 0; color: var(--qs-error); font-size: 12px; }

@@ -12,6 +12,8 @@ const props = defineProps<{ mode: FundMode }>()
 const funds = useFundsStore()
 const { fundId } = useActiveView()
 const fund = computed(() => funds.byId(fundId.value))
+/** A sub-fund runs by itself here, with its fund's money and dates. */
+const parent = computed(() => funds.parentOf(fundId.value))
 const state = computed(() => funds.stateFor(fundId.value, props.mode))
 const result = computed(() => state.value.result)
 const title = computed(() => props.mode === 'live' ? 'Live' : 'Backtest')
@@ -63,6 +65,10 @@ onMounted(() => { void funds.load() })
       </div>
       <span class="qs-fund-run__progress" role="status">{{ state.progressLabel || 'Working…' }}</span>
     </div>
+    <p v-if="parent" class="qs-fund-run__note">
+      {{ fund.name }} by itself, with the money and dates of <NuxtLink :to="`/algo/manual/funds/${parent.id}/${mode}`">{{ parent.name }}</NuxtLink>.
+      Inside {{ parent.name }} it gets the part {{ parent.name }}'s method gives it.
+    </p>
     <p v-if="state.error" class="qs-fund-run__error" role="alert">{{ state.error }}</p>
     <p v-if="saveError" class="qs-fund-run__error" role="alert">{{ saveError }}</p>
 
@@ -75,7 +81,7 @@ onMounted(() => { void funds.load() })
       </div>
     </div>
     <div v-else-if="!state.isRunning" class="qs-fund-run__empty card">
-      {{ mode === 'live' ? 'Update to see today\'s split and how the fund has done since its live start.' : 'Run a backtest to compare every split method with Equal.' }}
+      {{ mode === 'live' ? 'Update to see today\'s split and how the fund has done since its live start.' : funds.holdsSubFunds(fund) ? 'Run a backtest to compare every split method between the sub-funds with Equal, and each sub-fund by itself.' : 'Run a backtest to compare every split method with Equal.' }}
     </div>
   </div>
   <div v-else-if="funds.loaded" class="qs-fund-run__empty card">This fund no longer exists.</div>
@@ -92,6 +98,8 @@ onMounted(() => { void funds.load() })
 .qs-fund-run__fill { height: 100%; background: var(--qs-accent); transition: width 200ms ease; }
 .qs-fund-run__progress { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .qs-fund-run__error { flex-shrink: 0; margin: 0; color: var(--qs-error); font-size: var(--qss-text-label); overflow-wrap: anywhere; }
+.qs-fund-run__note { flex-shrink: 0; margin: 0; color: var(--qs-text-secondary); font-size: var(--qss-text-label); overflow-wrap: anywhere; }
+.qs-fund-run__note a { color: var(--qs-accent); }
 .qs-fund-run__results { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: var(--qss-gap); }
 .qs-fund-run__chart { flex: 1 1 0; min-height: clamp(180px, calc(100% - 272px), 230px); }
 .qs-fund-run__grid { flex: 0 1 312px; min-height: 260px; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--qss-gap); }

@@ -60,6 +60,26 @@ export const useFundsStore = defineStore('systems/funds', () => {
     return funds.value.find(f => f.id === id)
   }
 
+  /** Whether a fund holds sub-funds (or held them and lost them all: it still runs as a fund of sub-funds). */
+  function holdsSubFunds(fund: Fund | undefined) {
+    return !!fund && Array.isArray(fund.subFunds) && !fund.members.length
+  }
+
+  /** The fund that holds `id` as a sub-fund. */
+  function parentOf(id: string) {
+    return funds.value.find(f => f.id !== id && (f.subFunds ?? []).includes(id))
+  }
+
+  /** A fund's sub-funds that still exist, in its order. */
+  function subFundsOf(id: string) {
+    return (byId(id)?.subFunds ?? []).map(byId).filter((f): f is Fund => !!f)
+  }
+
+  /** The rail's order: every fund that is no one's sub-fund, each with its sub-funds right under it. */
+  const tree = computed(() => funds.value
+    .filter(f => !parentOf(f.id))
+    .map(f => ({ fund: f, subs: holdsSubFunds(f) ? subFundsOf(f.id) : [] })))
+
   async function load(force = false) {
     if (loaded.value && !force) return
     try {
@@ -71,11 +91,15 @@ export const useFundsStore = defineStore('systems/funds', () => {
     }
   }
 
-  async function save(fund: Fund) {
-    const saved = await engine.saveFund(fund)
+  /** Saves a fund; with `parentId` it becomes a sub-fund of that fund too. A save that changes which funds hold which
+   *  reads the whole list again, so every fund shows its new place. */
+  async function save(fund: Fund, parentId?: string) {
+    const before = byId(fund.id)
+    const saved = await engine.saveFund(fund, parentId)
     const at = funds.value.findIndex(f => f.id === saved.id)
     if (at >= 0) funds.value[at] = saved
     else funds.value.push(saved)
+    if (parentId || JSON.stringify(before?.subFunds ?? []) !== JSON.stringify(saved.subFunds ?? [])) await load(true)
     return saved
   }
 
@@ -83,6 +107,8 @@ export const useFundsStore = defineStore('systems/funds', () => {
     await engine.deleteFund(id)
     funds.value = funds.value.filter(f => f.id !== id)
     for (const mode of ['backtest', 'live'] as const) delete states[`${id}:${mode}`]
+    // A fund that held it lost it; the sub-funds of a deleted fund are funds of their own again.
+    await load(true)
   }
 
   function stateFor(id: string, mode: FundMode): FundRunState {
@@ -135,5 +161,5 @@ export const useFundsStore = defineStore('systems/funds', () => {
     })
   }
 
-  return { funds, loaded, error, states, runningKey, byId, load, save, remove, stateFor, setProgress, run }
+  return { funds, loaded, error, states, runningKey, tree, byId, holdsSubFunds, parentOf, subFundsOf, load, save, remove, stateFor, setProgress, run }
 })
