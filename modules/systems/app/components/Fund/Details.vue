@@ -127,7 +127,7 @@ function heat(value: number | null) {
           <tbody>
             <tr v-for="r in fund.rebalances" :key="r.date">
               <td class="mono">{{ r.date }}</td>
-              <td v-if="scoped" class="qs-fund-details__wrap">{{ r.scope?.length ? r.scope.join(', ') : 'Whole fund' }}</td>
+              <td v-if="scoped">{{ r.scope?.length ? r.scope.join(', ') : 'Whole fund' }}</td>
               <td v-for="m in fund.members" :key="m.id" class="num mono">{{ money(r.values[m.id] ?? 0, 0) }}</td>
               <td class="num mono">{{ money(r.cash, 0) }}</td>
               <td class="num mono">{{ money(r.cost) }}</td>

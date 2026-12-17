@@ -238,6 +238,7 @@ async function save() {
 .qs-fund-form__systems { flex: 1; display: flex; flex-direction: column; gap: var(--qss-gap-tight); min-height: 120px; padding: var(--qss-panel-pad); }
 .qs-fund-form__systems-head { flex-shrink: 0; display: flex; align-items: center; justify-content: space-between; gap: var(--qss-gap); }
 .qs-fund-form__head-actions { display: flex; align-items: center; gap: var(--qss-gap-tight); min-width: 0; }
+.qs-fund-form__head-actions .btn { flex-shrink: 0; white-space: nowrap; }
 .qs-fund-form__filter { max-width: 220px; }
 .qs-fund-form__list { flex: 1; min-height: 0; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); align-content: start; gap: 2px var(--qss-gap); }
 .qs-fund-form__system { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; min-height: 30px; }

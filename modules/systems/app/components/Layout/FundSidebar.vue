@@ -92,7 +92,9 @@ onActivated(refresh)
     <p class="qs-fund-side__note">
       {{ ofSubFunds
         ? 'A fund of sub-funds splits its money between them, and each sub-fund between its systems. Under Execution it trades them all on one account, each system with its own slice.'
-        : 'A fund is a portfolio of systems. Under Execution it trades them on one account, each system with its own slice.' }}
+        : parent
+          ? `A sub-fund is a portfolio of systems inside ${parent.name}, which trades them on its account, each system with its own slice.`
+          : 'A fund is a portfolio of systems. Under Execution it trades them on one account, each system with its own slice.' }}
     </p>
   </div>
 </template>
